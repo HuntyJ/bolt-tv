@@ -13,5 +13,18 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 slint = { version = "1.19.1", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-femtovg-wgpu", "unstable-wgpu-30"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+keyring-core = "1.1.1"
+
+# Version 1 shares zbus 5 with Slint.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1.0.1", default-features = false, features = ["rt-async-io-crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1.1.0"
+
 [build-dependencies]
 slint-build = "1.19.1"

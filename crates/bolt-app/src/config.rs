@@ -1,7 +1,9 @@
 //! Settings kept between runs.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +11,12 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Config {
     pub address: String,
+    /// Login for the receiver, if it needs one.
+    pub user: String,
+    /// Whether there is a password as well. It is in the system's password
+    /// store, never here.
+    pub has_password: bool,
+    pub stream_port: u16,
     /// Service reference of the last channel watched.
     pub channel: String,
     pub volume: f32,
@@ -48,6 +56,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             address: String::new(),
+            user: String::new(),
+            has_password: false,
+            stream_port: bolt_enigma2::STREAM_PORT,
             channel: String::new(),
             volume: 1.0,
             free_tuner: true,
@@ -88,8 +99,24 @@ impl Config {
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)
+        write_private(&path, &serde_json::to_string_pretty(self)?)
     }
+}
+
+/// Writes a file that other users of the computer cannot read.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        // The file may be from an older version.
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -97,9 +124,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn never_writes_a_password() {
+        let old = r#"{"address":"box","user":"root","password":"secret"}"#;
+        let config: Config = serde_json::from_str(old).unwrap();
+        assert_eq!(config.user, "root");
+        assert!(!serde_json::to_string(&config).unwrap().contains("secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_the_file_from_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("bolt-tv-test-{}", std::process::id()));
+        std::fs::write(&path, "an older and longer file").unwrap();
+        write_private(&path, "new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
     fn missing_settings_take_their_defaults() {
         let config: Config = serde_json::from_str(r#"{"address":"192.0.2.1"}"#).unwrap();
         assert_eq!(config.address, "192.0.2.1");
+        assert_eq!(config.stream_port, 8001);
         assert_eq!(config.volume, 1.0);
         assert!(config.free_tuner);
         assert!(config.graphics_card);

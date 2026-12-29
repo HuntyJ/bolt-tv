@@ -1,0 +1,137 @@
+# Builds and tests the apps for Windows and macOS. For a version tag such as
+# v0.1.0-beta.1, also publishes them as a release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Works without the Visual C++ runtime being installed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p bolt-app
+      - name: Test
+        run: cargo test --release --locked --workspace
+      - name: Test the password store
+        run: cargo test --release --locked -p bolt-app -- --ignored
+      - name: Start the app
+        run: python .github/smoke/run.py target/release/bolt-app.exe pictures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures-windows
+          path: pictures
+          if-no-files-found: ignore
+      - name: Package
+        shell: bash
+        run: |
+          mkdir "Bolt TV"
+          cp target/release/bolt-app.exe "Bolt TV/Bolt TV.exe"
+          cp LICENSE README.md "Bolt TV/"
+          python .github/licences.py x86_64-pc-windows-msvc > "Bolt TV/THIRD-PARTY-LICENCES.txt"
+          7z a bolt-tv-windows-x64.zip "Bolt TV"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-windows
+          path: bolt-tv-windows-x64.zip
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - name: Build
+        run: cargo build --release --locked -p bolt-app --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Test
+        run: cargo test --release --locked --workspace --target aarch64-apple-darwin
+      - name: Test the password store
+        run: cargo test --release --locked -p bolt-app --target aarch64-apple-darwin -- --ignored
+      - name: Package
+        run: |
+          contents="Bolt TV.app/Contents"
+          mkdir -p "$contents/MacOS" "$contents/Resources"
+          lipo -create -output "$contents/MacOS/bolt-tv" \
+            target/aarch64-apple-darwin/release/bolt-app target/x86_64-apple-darwin/release/bolt-app
+          cp LICENSE README.md "$contents/Resources/"
+          python3 .github/licences.py aarch64-apple-darwin x86_64-apple-darwin > "$contents/Resources/THIRD-PARTY-LICENCES.txt"
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "bolt-app").version')
+          cat > "$contents/Info.plist" <<END
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>bolt-tv</string>
+            <key>CFBundleIdentifier</key><string>io.github.huntyj.bolt-tv</string>
+            <key>CFBundleName</key><string>Bolt TV</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSLocalNetworkUsageDescription</key><string>Bolt TV looks for your receiver and plays its channels over your home network.</string>
+          </dict>
+          </plist>
+          END
+          plutil -lint "$contents/Info.plist"
+          codesign --force --sign - "Bolt TV.app"
+          ditto -c -k --keepParent "Bolt TV.app" bolt-tv-macos.zip
+      - name: Start the app
+        run: python3 .github/smoke/run.py "Bolt TV.app/Contents/MacOS/bolt-tv" pictures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures-macos
+          path: pictures
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-macos
+          path: bolt-tv-macos.zip
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: app-*
+          merge-multiple: true
+          path: apps
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd apps && sha256sum *.zip > SHA256SUMS.txt)
+          cat > notes.md <<'END'
+          An early test version. You need an Enigma2 receiver with OpenWebif on your home network.
+
+          **Windows** (64-bit): download `bolt-tv-windows-x64.zip`, extract it and start **Bolt TV**. The app is not signed, so Windows may warn about it. Choose **More info**, then **Run anyway**.
+
+          **macOS** (11 or later, Apple and Intel processors): download `bolt-tv-macos.zip`, extract it and open **Bolt TV**. The app is not signed by a registered developer, so macOS blocks it the first time. Allow it in System Settings under **Privacy & Security**.
+
+          Both have been tested only by automatic checks so far, not with a real receiver.
+          END
+          gh release create "$GITHUB_REF_NAME" apps/* --verify-tag --prerelease \
+            --title "Bolt TV ${GITHUB_REF_NAME#v}" --notes-file notes.md

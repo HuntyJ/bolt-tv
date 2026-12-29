@@ -1,4 +1,4 @@
-import { Button, CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView, Palette } from "std-widgets.slint";
 
 export struct ChannelRow {
     number: int,
@@ -38,6 +38,20 @@ export struct GridRow {
 export struct GridTime {
     place: float,
     label: string,
+}
+
+// A receiver on the home network.
+export struct FoundRow {
+    name: string,
+    address: string,
+    locked: bool,
+}
+
+export enum SetupPage {
+    none,
+    receiver,
+    languages,
+    playback,
 }
 
 export struct MenuRow {
@@ -87,7 +101,72 @@ component Label inherits Text {
     vertical-alignment: center;
 }
 
+component LanguageSettings inherits VerticalLayout {
+    in property <[string]> languages;
+    in-out property <int> first-language;
+    in-out property <int> second-language;
+    in property <[string]> subtitle-languages;
+    in-out property <int> subtitle-language;
+    callback changed();
+    spacing: 12px;
+    Label { text: "Sound language"; font-size: 15px; }
+    ComboBox {
+        model: root.languages;
+        current-index <=> root.first-language;
+        selected => { root.changed(); }
+    }
+    Label { text: "If that is not available"; font-size: 15px; }
+    ComboBox {
+        model: root.languages;
+        current-index <=> root.second-language;
+        selected => { root.changed(); }
+    }
+    Label { text: "Subtitles"; font-size: 15px; }
+    ComboBox {
+        model: root.subtitle-languages;
+        current-index <=> root.subtitle-language;
+        selected => { root.changed(); }
+    }
+}
+
+component PlaybackSettings inherits VerticalLayout {
+    in-out property <bool> free-tuner;
+    in-out property <bool> graphics-card;
+    in-out property <bool> stretch;
+    callback changed();
+    spacing: 12px;
+    CheckBox {
+        text: "Switch the receiver to standby if it is using the tuner";
+        checked <=> root.free-tuner;
+        toggled => { root.changed(); }
+    }
+    Text {
+        text: "This turns off the picture on the television. Recordings are never interrupted.";
+        color: Theme.dim;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+    CheckBox {
+        text: "Use the graphics card for 4K channels";
+        checked <=> root.graphics-card;
+        toggled => { root.changed(); }
+    }
+    Text {
+        text: "The processor takes over where the graphics card cannot. Applies from the next channel change.";
+        color: Theme.dim;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+    CheckBox {
+        text: "Stretch 4:3 pictures to fill the screen";
+        checked <=> root.stretch;
+        toggled => { root.changed(); }
+    }
+}
+
 export component MainWindow inherits Window {
+    // Everything here is dark, whatever the system prefers.
+    init => { Palette.color-scheme = ColorScheme.dark; }
     title: "Bolt TV";
     preferred-width: 1280px;
     preferred-height: 720px;
@@ -110,7 +189,22 @@ export component MainWindow inherits Window {
     in property <bool> connected;
     in property <bool> connecting;
     in-out property <string> address;
+    in-out property <string> user;
+    in-out property <string> password;
+    in-out property <string> stream-port;
+    in-out property <bool> more-options;
     in property <string> connect-error;
+    // What is connected now.
+    in property <string> receiver;
+    in property <[FoundRow]> found;
+    in property <bool> searching;
+    // Nothing has ever been set up.
+    in property <bool> welcome;
+    in-out property <SetupPage> setup-page;
+    callback cancel-connect();
+    callback find-receivers();
+    callback change-receiver();
+    callback finish-setup();
     in property <string> status;
     in property <string> clock;
     in property <string> totals;
@@ -166,7 +260,7 @@ export component MainWindow inherits Window {
     in-out property <bool> settings-open;
     callback settings-changed();
 
-    callback connect(string);
+    callback connect();
     callback tune(int);
     callback zap(int);
     callback change-bouquet(int);
@@ -279,7 +373,7 @@ export component MainWindow inherits Window {
             }
         }
         key-pressed(event) => {
-            if !root.connected {
+            if !root.connected || root.setup-page != SetupPage.none {
                 return reject;
             }
             if root.menu-open {
@@ -798,94 +892,248 @@ export component MainWindow inherits Window {
                 }
                 reject
             }
-            content := VerticalLayout {
-                padding: 24px;
-                spacing: 12px;
-                Label { text: "Settings"; font-size: 22px; font-weight: 700; }
-                Label { text: "Sound language"; font-size: 15px; }
-                ComboBox {
-                    model: root.languages;
-                    current-index <=> root.first-language;
-                    selected => { root.settings-changed(); }
-                }
-                Label { text: "If that is not available"; font-size: 15px; }
-                ComboBox {
-                    model: root.languages;
-                    current-index <=> root.second-language;
-                    selected => { root.settings-changed(); }
-                }
-                Label { text: "Subtitles"; font-size: 15px; }
-                ComboBox {
-                    model: root.subtitle-languages;
-                    current-index <=> root.subtitle-language;
-                    selected => { root.settings-changed(); }
-                }
-                Rectangle { height: 4px; }
-                CheckBox {
-                    text: "Switch the receiver to standby if it is using the tuner";
-                    checked <=> root.free-tuner;
-                    toggled => { root.settings-changed(); }
-                }
-                Text {
-                    text: "This turns off the picture on the television. Recordings are never interrupted.";
-                    color: Theme.dim;
-                    font-size: 13px;
-                    wrap: word-wrap;
-                }
-                CheckBox {
-                    text: "Use the graphics card for 4K channels";
-                    checked <=> root.graphics-card;
-                    toggled => { root.settings-changed(); }
-                }
-                Text {
-                    text: "The processor takes over where the graphics card cannot. Applies from the next channel change.";
-                    color: Theme.dim;
-                    font-size: 13px;
-                    wrap: word-wrap;
-                }
-                CheckBox {
-                    text: "Stretch 4:3 pictures to fill the screen";
-                    checked <=> root.stretch;
-                    toggled => { root.settings-changed(); }
-                }
-                Button {
-                    text: "Done";
-                    primary: true;
-                    clicked => {
-                        root.settings-open = false;
-                        keys.focus();
+            ScrollView {
+                content := VerticalLayout {
+                    width: parent.width;
+                    padding: 24px;
+                    spacing: 12px;
+                    Label { text: "Settings"; font-size: 22px; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Label { text: "Receiver"; font-size: 15px; }
+                            Label { text: root.receiver; color: Theme.dim; font-size: 13px; }
+                        }
+                        Button { text: "Change"; clicked => { root.change-receiver(); } }
+                    }
+                    LanguageSettings {
+                        languages: root.languages;
+                        first-language <=> root.first-language;
+                        second-language <=> root.second-language;
+                        subtitle-languages: root.subtitle-languages;
+                        subtitle-language <=> root.subtitle-language;
+                        changed => { root.settings-changed(); }
+                    }
+                    PlaybackSettings {
+                        free-tuner <=> root.free-tuner;
+                        graphics-card <=> root.graphics-card;
+                        stretch <=> root.stretch;
+                        changed => { root.settings-changed(); }
+                    }
+                    Button {
+                        text: "Done";
+                        primary: true;
+                        clicked => {
+                            root.settings-open = false;
+                            keys.focus();
+                        }
                     }
                 }
             }
         }
     }
 
-    if !root.connected: Rectangle {
+    // Shown over everything while there is no receiver yet, or to change it.
+    if root.setup-page != SetupPage.none: Rectangle {
+        background: root.connected && root.receiver != "" && root.setup-page == SetupPage.receiver ? #000000c0 : #0b0e14;
+        TouchArea { }
+        FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if event.text == Key.Escape && root.setup-page == SetupPage.receiver {
+                    root.cancel-connect();
+                    return accept;
+                }
+                reject
+            }
+            Rectangle {
+                width: min(root.width - 24px, 560px);
+                height: min(root.height - 24px, page.preferred-height);
+                x: (root.width - self.width) / 2;
+                y: (root.height - self.height) / 2;
+                border-radius: 10px;
+                background: #171c26;
+                ScrollView {
+                    page := VerticalLayout {
+                        width: parent.width;
+                        padding: 24px;
+                        spacing: 12px;
+
+                        if root.setup-page == SetupPage.receiver: VerticalLayout {
+                            spacing: 12px;
+                            Label { text: root.connected ? "Change receiver" : root.welcome ? "Welcome to Bolt TV" : "Connect to your receiver"; font-size: 24px; font-weight: 700; }
+                            Text {
+                                text: "Bolt TV shows the channels of an Enigma2 receiver on your home network. Choose yours, or enter its address.";
+                                color: Theme.dim;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Label {
+                                    text: root.searching ? "Looking for receivers…" : root.found.length == 0 ? "No receivers found" : "Found on your network";
+                                    font-size: 15px;
+                                    horizontal-stretch: 1;
+                                }
+                                Button {
+                                    text: "Search again";
+                                    enabled: !root.searching;
+                                    clicked => { root.find-receivers(); }
+                                }
+                            }
+                            for receiver in root.found: Button {
+                                text: receiver.name + "  ·  " + receiver.address;
+                                enabled: !root.connecting;
+                                clicked => {
+                                    root.address = receiver.address;
+                                    if receiver.locked && root.password == "" {
+                                        root.more-options = true;
+                                    } else {
+                                        root.connect();
+                                    }
+                                }
+                            }
+                            Label { text: "Address"; font-size: 15px; }
+                            LineEdit {
+                                text <=> root.address;
+                                placeholder-text: "192.168.1.10";
+                                enabled: !root.connecting;
+                                accepted => { root.connect(); }
+                            }
+                            CheckBox {
+                                text: "Password and port";
+                                checked <=> root.more-options;
+                            }
+                            if root.more-options: VerticalLayout {
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Label { text: "User name"; font-size: 14px; width: 110px; vertical-alignment: center; }
+                                    LineEdit {
+                                        text <=> root.user;
+                                        placeholder-text: "root";
+                                        enabled: !root.connecting;
+                                        accepted => { root.connect(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Label { text: "Password"; font-size: 14px; width: 110px; vertical-alignment: center; }
+                                    LineEdit {
+                                        text <=> root.password;
+                                        input-type: InputType.password;
+                                        enabled: !root.connecting;
+                                        accepted => { root.connect(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Label { text: "Stream port"; font-size: 14px; width: 110px; vertical-alignment: center; }
+                                    LineEdit {
+                                        text <=> root.stream-port;
+                                        placeholder-text: "8001";
+                                        enabled: !root.connecting;
+                                        accepted => { root.connect(); }
+                                    }
+                                }
+                            }
+                            if root.more-options: Text {
+                                text: "The password is kept encrypted in your computer's password store.";
+                                color: Theme.dim;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                            if root.connect-error != "": Text {
+                                text: root.connect-error;
+                                color: #ff8a80;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                if root.connected: Button {
+                                    text: "Cancel";
+                                    clicked => { root.cancel-connect(); }
+                                }
+                                Button {
+                                    text: root.connecting ? "Connecting…" : "Connect";
+                                    primary: true;
+                                    enabled: !root.connecting && root.address != "";
+                                    horizontal-stretch: 1;
+                                    clicked => { root.connect(); }
+                                }
+                            }
+                        }
+
+                        if root.setup-page == SetupPage.languages: VerticalLayout {
+                            spacing: 12px;
+                            Label { text: "Languages"; font-size: 24px; font-weight: 700; }
+                            Text {
+                                text: "Connected to " + root.receiver + ". Many channels offer more than one language. You can choose another for a single channel at any time.";
+                                color: Theme.dim;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            LanguageSettings {
+                                languages: root.languages;
+                                first-language <=> root.first-language;
+                                second-language <=> root.second-language;
+                                subtitle-languages: root.subtitle-languages;
+                                subtitle-language <=> root.subtitle-language;
+                                changed => { root.settings-changed(); }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Button { text: "Back"; clicked => { root.change-receiver(); } }
+                                Button {
+                                    text: "Next";
+                                    primary: true;
+                                    horizontal-stretch: 1;
+                                    clicked => { root.setup-page = SetupPage.playback; }
+                                }
+                            }
+                        }
+
+                        if root.setup-page == SetupPage.playback: VerticalLayout {
+                            spacing: 12px;
+                            Label { text: "Playback"; font-size: 24px; font-weight: 700; }
+                            PlaybackSettings {
+                                free-tuner <=> root.free-tuner;
+                                graphics-card <=> root.graphics-card;
+                                stretch <=> root.stretch;
+                                changed => { root.settings-changed(); }
+                            }
+                            Text {
+                                text: "You can change all of this later. Press S for the settings and G for the programme guide.";
+                                color: Theme.dim;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Button { text: "Back"; clicked => { root.setup-page = SetupPage.languages; } }
+                                Button {
+                                    text: "Start watching";
+                                    primary: true;
+                                    horizontal-stretch: 1;
+                                    clicked => { root.finish-setup(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !root.connected && root.setup-page == SetupPage.none: Rectangle {
         background: #0b0e14;
         VerticalLayout {
             alignment: center;
-            HorizontalLayout {
-                alignment: center;
-                VerticalLayout {
-                    width: min(root.width - 40px, 420px);
-                    spacing: 14px;
-                    Text { text: "Bolt TV"; color: Theme.text; font-size: 32px; font-weight: 700; }
-                    Text { text: "Address of your Enigma2 receiver"; color: Theme.dim; font-size: 15px; }
-                    LineEdit {
-                        text <=> root.address;
-                        placeholder-text: "192.168.1.10";
-                        enabled: !root.connecting;
-                        accepted(text) => { root.connect(text); }
-                    }
-                    Button {
-                        text: root.connecting ? "Connecting…" : "Connect";
-                        primary: true;
-                        enabled: !root.connecting && root.address != "";
-                        clicked => { root.connect(root.address); }
-                    }
-                    Text { text: root.connect-error; color: #ff8a80; font-size: 14px; wrap: word-wrap; }
-                }
-            }
+            spacing: 10px;
+            Text { text: "Bolt TV"; color: Theme.text; font-size: 32px; font-weight: 700; horizontal-alignment: center; }
+            Text { text: "Connecting to your receiver…"; color: Theme.dim; font-size: 15px; horizontal-alignment: center; }
         }
     }
 }

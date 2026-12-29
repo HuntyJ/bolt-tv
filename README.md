@@ -6,7 +6,7 @@ Bolt TV is written in Rust. Video and audio are decoded in Rust too, without FFm
 
 ## Status
 
-Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma H11S running openATV 7.6. Windows and macOS are planned but untested, and Android and iOS may follow.
+Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma H11S running openATV 7.6. There are test versions for Windows and macOS, which have not been tried with a real receiver yet. Android and iOS may follow.
 
 What works:
 
@@ -27,7 +27,11 @@ What does not work yet:
 - HDR output to HDR screens
 - Decoding H.264 and MPEG-2 on the graphics card. The processor does that.
 - Channels the receiver sends still encrypted. Bolt TV does not decrypt anything.
-- Receivers that need a password
+- Encrypted connections (HTTPS) to the receiver
+
+## Installing
+
+Download the app for Windows or macOS from the [releases](https://github.com/HuntyJ/bolt-tv/releases). It is not signed, so the system warns you the first time you start it. The notes of each release say how to allow it. On Linux, build it yourself for now.
 
 ## Building
 
@@ -59,7 +63,13 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -p bolt-app
 
 ## Using it
 
-The receiver needs OpenWebif, which most Enigma2 images include, and streaming on port 8001. When Bolt TV first starts, enter the receiver's address, for example `192.168.1.10`.
+The receiver needs OpenWebif, which most Enigma2 images include, and streaming, usually on port 8001.
+
+When Bolt TV first starts, it looks for receivers on your network. Choose yours, or enter its address, for example `192.168.1.10`. If OpenWebif uses another port than 80, the search does not find the receiver; add the port to the address, as in `192.168.1.10:8080`. The next two pages ask for your languages and playback options.
+
+If the receiver needs a login or streams on another port, tick **Password and port**. Bolt TV keeps the password in your computer's encrypted password store, such as Windows Credential Manager, the macOS keychain, GNOME Keyring or KWallet, and never in its own settings file. Without such a store, you enter the password each time Bolt TV starts.
+
+To change the receiver later, press **S** and choose **Change**. The current channel keeps playing until the new connection works.
 
 | Key | Action |
 | --- | --- |

@@ -1,17 +1,23 @@
 //! Client for Enigma2 receivers running OpenWebif.
 
+mod discover;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
+
+pub use discover::{Found, discover};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Tuning can take several seconds when the dish has to switch satellite.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(12);
-const STREAM_PORT: u16 = 8001;
+pub const STREAM_PORT: u16 = 8001;
 /// How long a tuner takes to become free after a stream or the TV lets go.
 const RELEASE_DELAY: Duration = Duration::from_millis(700);
 const RELEASE_ATTEMPTS: u32 = 5;
@@ -20,7 +26,16 @@ const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("could not reach the receiver: {0}")]
-    Http(#[from] ureq::Error),
+    Http(ureq::Error),
+    #[error("the receiver wants a user name and password")]
+    Password {
+        /// Whether it is certain that OpenWebif is asking.
+        openwebif: bool,
+    },
+    #[error("no Enigma2 receiver with OpenWebif at this address")]
+    NotReceiver,
+    #[error("the receiver does not offer streams on port {0}")]
+    NoStreams(u16),
     #[error("could not reach the receiver: {0}")]
     Io(#[from] std::io::Error),
     #[error("the receiver refused the stream: {0}")]
@@ -33,6 +48,16 @@ pub enum Error {
     Recording,
     #[error("the receiver's tuner is in use by another device")]
     BusyElsewhere,
+}
+
+impl From<ureq::Error> for Error {
+    fn from(error: ureq::Error) -> Self {
+        match error {
+            // What something else at this address might answer.
+            ureq::Error::StatusCode(404) | ureq::Error::Json(_) => Self::NotReceiver,
+            error => Self::Http(error),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -151,11 +176,23 @@ fn flag<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> 
     })
 }
 
+fn agent(limit: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(limit))
+        // Keeps the headers of refusals, which say who refused.
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
 #[derive(Clone)]
 pub struct Client {
     host: String,
     web_port: u16,
     stream_port: u16,
+    /// Value of the header that logs in, if there is a password.
+    login: Option<String>,
     agent: ureq::Agent,
 }
 
@@ -172,16 +209,12 @@ impl Client {
             },
             None => (address, 80),
         };
-        let agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            .build()
-            .into();
         Self {
             host: host.to_owned(),
             web_port,
             stream_port: STREAM_PORT,
-            agent,
+            login: None,
+            agent: agent(REQUEST_TIMEOUT),
         }
     }
 
@@ -190,13 +223,76 @@ impl Client {
         self
     }
 
+    /// Logs in with every request, unless both are empty.
+    pub fn with_login(mut self, user: &str, password: &str) -> Self {
+        self.login = (!user.is_empty() || !password.is_empty()).then(|| {
+            let login = BASE64_STANDARD.encode(format!("{user}:{password}"));
+            format!("Basic {login}")
+        });
+        self
+    }
+
+    /// Gives up on requests that take longer.
+    fn with_limit(mut self, limit: Duration) -> Self {
+        self.agent = agent(limit);
+        self
+    }
+
+    /// The receiver's brand and model.
+    pub fn device(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Response {
+            info: Info,
+        }
+        #[derive(Deserialize)]
+        struct Info {
+            #[serde(default, deserialize_with = "text")]
+            brand: String,
+            #[serde(default, deserialize_with = "text")]
+            model: String,
+        }
+        let Response { info } = self.get("about", &[])?;
+        let name = format!("{} {}", info.brand, info.model);
+        Ok(match name.trim() {
+            "" => "Enigma2 receiver".to_owned(),
+            name => name.to_owned(),
+        })
+    }
+
+    /// Finds out whether streams can be had, without tuning to anything.
+    pub fn check_streams(&self) -> Result<()> {
+        match self.stream_socket() {
+            Ok(_) => Ok(()),
+            Err(_) => Err(Error::NoStreams(self.stream_port)),
+        }
+    }
+
+    fn stream_socket(&self) -> Result<TcpStream> {
+        let address = (self.host.as_str(), self.stream_port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| std::io::Error::other("the receiver's name has no address"))?;
+        Ok(TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?)
+    }
+
     fn get<T: DeserializeOwned>(&self, method: &str, query: &[(&str, &str)]) -> Result<T> {
         let url = format!("http://{}:{}/api/{method}", self.host, self.web_port);
-        let mut response = self
-            .agent
-            .get(url)
-            .query_pairs(query.iter().copied())
-            .call()?;
+        let mut request = self.agent.get(url).query_pairs(query.iter().copied());
+        if let Some(login) = &self.login {
+            request = request.header("Authorization", login);
+        }
+        let mut response = request.call()?;
+        let status = response.status().as_u16();
+        if status == 401 {
+            let realm = response.headers().get("WWW-Authenticate");
+            let realm = realm.and_then(|r| r.to_str().ok()).unwrap_or_default();
+            return Err(Error::Password {
+                openwebif: realm.to_lowercase().contains("openwebif"),
+            });
+        }
+        if status >= 400 {
+            return Err(ureq::Error::StatusCode(status).into());
+        }
         Ok(response
             .body_mut()
             .with_config()
@@ -323,17 +419,17 @@ impl Client {
     /// `connected` receives a handle that can cancel the wait from another
     /// thread, and end the stream later.
     pub fn open_stream(&self, channel: &str, connected: impl FnOnce(Stopper)) -> Result<Stream> {
-        let address = (self.host.as_str(), self.stream_port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| std::io::Error::other("the receiver's name has no address"))?;
-        let socket = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+        let socket = self.stream_socket()?;
         socket.set_read_timeout(Some(STREAM_TIMEOUT))?;
         connected(Stopper(socket.try_clone()?));
         let path = channel.replace(' ', "%20").replace(['\r', '\n'], "");
+        let login = match &self.login {
+            Some(login) => format!("Authorization: {login}\r\n"),
+            None => String::new(),
+        };
         write!(
             &socket,
-            "GET /{path} HTTP/1.0\r\nHost: {}\r\nUser-Agent: BoltTV\r\n\r\n",
+            "GET /{path} HTTP/1.0\r\nHost: {}\r\nUser-Agent: BoltTV\r\n{login}\r\n",
             self.host
         )?;
 
@@ -342,8 +438,10 @@ impl Client {
         // Bounded, so a misbehaving server cannot fill memory with headers.
         let mut head = (&mut reader).take(16 * 1024);
         head.read_line(&mut status)?;
-        if status.split_whitespace().nth(1) != Some("200") {
-            return Err(Error::Refused(status.trim().to_owned()));
+        match status.split_whitespace().nth(1) {
+            Some("200") => {}
+            Some("401") => return Err(Error::Password { openwebif: false }),
+            _ => return Err(Error::Refused(status.trim().to_owned())),
         }
         loop {
             let mut line = String::new();
@@ -446,6 +544,75 @@ mod tests {
         assert_eq!(bouquets[0].channels[0].name, "One HD");
     }
 
+    /// Answers one request with `response` and returns all its headers.
+    fn serve_headers(response: Vec<u8>) -> (u16, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let lines = BufReader::new(socket.try_clone().unwrap()).lines();
+            let request = lines.map(|l| l.unwrap()).take_while(|l| !l.is_empty());
+            let request = request.collect();
+            socket.write_all(&response).unwrap();
+            request
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn logs_in_for_the_web_interface_and_streams() {
+        let logs_in = |request: Vec<String>| {
+            let mut headers = request.iter().filter_map(|line| line.split_once(": "));
+            headers.any(|(name, value)| {
+                name.eq_ignore_ascii_case("authorization") && value == "Basic cm9vdDpzZWNyZXQ="
+            })
+        };
+        let (port, server) = serve_headers(json(r#"{"events":[]}"#));
+        let secret = client(port).with_login("root", "secret");
+        secret.guide("1:0:").unwrap();
+        assert!(logs_in(server.join().unwrap()));
+        let (port, server) = serve_headers(picture());
+        let secret = client(port).with_login("root", "secret");
+        drop(secret.open_stream("1:0:", |_| ()).unwrap());
+        assert!(logs_in(server.join().unwrap()));
+        let (port, server) = serve_headers(json(r#"{"events":[]}"#));
+        client(port).with_login("", "").guide("1:0:").unwrap();
+        let request = server.join().unwrap().join("\n").to_lowercase();
+        assert!(!request.contains("authorization"), "{request}");
+    }
+
+    #[test]
+    fn recognises_a_receiver() {
+        let device = |response: Vec<u8>| {
+            let (port, _server) = serve(response);
+            client(port).device()
+        };
+        let about = r#"{"info":{"brand":"Zgemma","model":"H11.S","lcd":0}}"#;
+        assert_eq!(device(json(about)).unwrap(), "Zgemma H11.S");
+        assert_eq!(device(json(r#"{"info":{}}"#)).unwrap(), "Enigma2 receiver");
+        for other in [
+            json("<html>A printer</html>"),
+            json("{}"),
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ] {
+            assert!(matches!(device(other), Err(Error::NotReceiver)));
+        }
+        let locked = |realm| {
+            format!(
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"{realm}\"\r\nContent-Length: 0\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        assert!(matches!(
+            device(locked("OpenWebif")),
+            Err(Error::Password { openwebif: true })
+        ));
+        assert!(matches!(
+            device(locked("Router")),
+            Err(Error::Password { openwebif: false })
+        ));
+    }
+
     #[test]
     fn asks_for_part_of_a_bouquets_guide() {
         let (port, server) = serve(json(r#"{"events":[]}"#));
@@ -510,6 +677,11 @@ mod tests {
             Err(Error::Busy)
         ));
         let (port, _server) = serve(b"HTTP/1.0 401 Unauthorized\r\n\r\n".to_vec());
+        assert!(matches!(
+            client(port).open_stream("1:0:", |_| ()),
+            Err(Error::Password { .. })
+        ));
+        let (port, _server) = serve(b"HTTP/1.0 500 Oops\r\n\r\n".to_vec());
         assert!(matches!(
             client(port).open_stream("1:0:", |_| ()),
             Err(Error::Refused(_))

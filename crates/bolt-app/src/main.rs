@@ -5,6 +5,7 @@ mod config;
 mod control;
 mod grid;
 mod languages;
+mod password;
 mod video_surface;
 
 use std::cell::{Cell, RefCell};
@@ -24,6 +25,7 @@ use channels::{FAVOURITES, Place};
 use config::{Config, SoundTrack, SubtitleTrack};
 use control::Control;
 use grid::{Programmes, View};
+use password::Account;
 use video_surface::VideoSurface;
 
 slint::include_modules!();
@@ -49,12 +51,51 @@ enum Menu {
     Subtitles(Vec<subtitle::Id>),
 }
 
+/// How to reach the receiver.
+struct Connection {
+    /// A name or number, with a port if the web interface is not on port 80.
+    address: String,
+    user: String,
+    password: String,
+    stream_port: u16,
+}
+
+impl Connection {
+    fn saved(config: &Config, password: String) -> Self {
+        Self {
+            address: config.address.clone(),
+            user: config.user.clone(),
+            password,
+            stream_port: config.stream_port,
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::new(&self.address)
+            .with_login(&self.user, &self.password)
+            .with_stream_port(self.stream_port)
+    }
+
+    fn account(&self) -> Account {
+        Account {
+            address: self.address.clone(),
+            user: self.user.clone(),
+        }
+    }
+}
+
 struct App {
     window: MainWindow,
     control: Control,
     audio: Option<AudioOutput>,
     config: RefCell<Config>,
     client: RefCell<Option<Client>>,
+    /// The receiver's password, as last used or found in the password store.
+    password: RefCell<String>,
+    /// Whether the first setup is still going on.
+    first_setup: Cell<bool>,
+    /// Counts connections tried, so that late answers can be told apart.
+    attempt: Cell<u32>,
     /// The favourites, then the receiver's bouquets.
     bouquets: RefCell<Vec<Bouquet>>,
     bouquet: Cell<usize>,
@@ -81,48 +122,279 @@ fn background<T: Send + 'static>(
 ) {
     std::thread::spawn(move || {
         let result = work();
-        // Fails only when the application is closing.
-        let _ = slint::invoke_from_event_loop(move || {
-            let app = APP.with_borrow(Clone::clone);
-            if let Some(app) = app {
-                done(&app, result);
-            }
-        });
+        in_window(move |app| done(app, result));
+    });
+}
+
+/// Runs `action` in the window's thread, from any other.
+fn in_window(action: impl FnOnce(&Rc<App>) + Send + 'static) {
+    // Fails only when the application is closing.
+    let _ = slint::invoke_from_event_loop(move || {
+        let app = APP.with_borrow(Clone::clone);
+        if let Some(app) = app {
+            action(&app);
+        }
     });
 }
 
 impl App {
-    fn connect(&self, address: String) {
-        let address = address.trim().to_owned();
-        if address.is_empty() || self.window.get_connecting() {
+    /// Opens the page for the receiver's address and login, and looks for
+    /// receivers.
+    fn open_receiver_page(&self) {
+        {
+            let config = self.config.borrow();
+            let w = &self.window;
+            w.set_address(config.address.as_str().into());
+            w.set_user(config.user.as_str().into());
+            w.set_password(self.password.borrow().as_str().into());
+            w.set_stream_port(config.stream_port.to_string().into());
+            w.set_more_options(
+                !config.user.is_empty()
+                    || config.has_password
+                    || config.stream_port != bolt_enigma2::STREAM_PORT,
+            );
+            w.set_connect_error("".into());
+            w.set_settings_open(false);
+            w.set_setup_page(SetupPage::Receiver);
+        }
+        self.find_receivers();
+    }
+
+    fn find_receivers(&self) {
+        if self.window.get_searching() {
+            return;
+        }
+        self.window.set_searching(true);
+        let rows = Rc::new(VecModel::<FoundRow>::default());
+        self.window.set_found(ModelRc::from(rows));
+        background(
+            || bolt_enigma2::discover(|receiver| in_window(move |app| app.show_found(receiver))),
+            |app, ()| app.window.set_searching(false),
+        );
+    }
+
+    fn show_found(&self, receiver: bolt_enigma2::Found) {
+        let rows = self.window.get_found();
+        let Some(rows) = rows.as_any().downcast_ref::<VecModel<FoundRow>>() else {
+            return;
+        };
+        rows.push(FoundRow {
+            name: receiver
+                .name
+                .as_deref()
+                .unwrap_or("Receiver with a password")
+                .into(),
+            address: receiver.address.into(),
+            locked: receiver.name.is_none(),
+        });
+    }
+
+    /// Connects as the receiver page says.
+    fn connect_from_page(&self) {
+        let w = &self.window;
+        let Ok(stream_port @ 1..) = w.get_stream_port().trim().parse() else {
+            w.set_connect_error("The stream port is a number up to 65535, usually 8001.".into());
+            return;
+        };
+        self.connect(Connection {
+            address: w.get_address().trim().to_owned(),
+            user: w.get_user().trim().to_owned(),
+            password: w.get_password().into(),
+            stream_port,
+        });
+    }
+
+    fn connect(&self, connection: Connection) {
+        if connection.address.is_empty() || self.window.get_connecting() {
             return;
         }
         self.window.set_connecting(true);
         self.window.set_connect_error("".into());
-        let client = Client::new(&address);
+        let attempt = self.attempt.get() + 1;
+        self.attempt.set(attempt);
+        let client = connection.client();
         background(
             {
                 let client = client.clone();
-                move || client.bouquets().map_err(|e| e.to_string())
+                move || {
+                    let name = client.device()?;
+                    client.check_streams()?;
+                    Ok((name, client.bouquets()?))
+                }
             },
-            move |app, result| {
+            move |app, result: Result<_, bolt_enigma2::Error>| {
+                if app.attempt.get() != attempt {
+                    return; // Cancelled.
+                }
                 app.window.set_connecting(false);
-                match result {
-                    Ok(bouquets) if bouquets.is_empty() => {
-                        app.window
-                            .set_connect_error("The receiver has no TV channels".into());
+                let result = match result {
+                    Ok((name, bouquets)) if !bouquets.is_empty() => {
+                        app.connected(connection, &name, client, bouquets);
+                        return;
                     }
-                    Ok(bouquets) => app.connected(address, client, bouquets),
-                    Err(e) => app.window.set_connect_error(e.into()),
+                    result => result,
+                };
+                if app.window.get_setup_page() != SetupPage::Receiver {
+                    app.open_receiver_page();
+                }
+                let problem = match result {
+                    Ok(_) => "The receiver has no TV channels.".to_owned(),
+                    Err(e) => app.connect_problem(&connection, &e),
+                };
+                app.window.set_connect_error(problem.into());
+            },
+        );
+    }
+
+    fn connect_problem(&self, connection: &Connection, error: &bolt_enigma2::Error) -> String {
+        use bolt_enigma2::Error;
+        match error {
+            Error::Password { .. } => {
+                self.window.set_more_options(true);
+                if connection.user.is_empty() && connection.password.is_empty() {
+                    "This receiver needs a user name and password.".to_owned()
+                } else {
+                    "The receiver did not accept this user name and password.".to_owned()
+                }
+            }
+            Error::NotReceiver => format!(
+                "Something else answers at {}, or OpenWebif is not installed on the receiver.",
+                connection.address
+            ),
+            Error::NoStreams(port) => {
+                self.window.set_more_options(true);
+                format!(
+                    "The receiver answers, but not on port {port}, where it should offer streams."
+                )
+            }
+            _ => format!(
+                "Nothing answers at {}. Check the address, and that the receiver is switched on.",
+                connection.address
+            ),
+        }
+    }
+
+    /// Connects as in the last run.
+    fn connect_as_saved(&self) {
+        let saved = Connection::saved(&self.config.borrow(), String::new());
+        if !self.config.borrow().has_password {
+            self.connect(saved);
+            return;
+        }
+        background(
+            move || (password::load(&saved.account()), saved),
+            |app, (password, saved)| match password {
+                Ok(password) => {
+                    *app.password.borrow_mut() = password.clone();
+                    app.connect(Connection { password, ..saved });
+                }
+                Err(e) => {
+                    eprintln!("could not get the password: {e}");
+                    app.open_receiver_page();
+                    app.window.set_connect_error(
+                        "Your computer's password store did not give Bolt TV the password. \
+                         Enter it again."
+                            .into(),
+                    );
                 }
             },
         );
     }
 
-    fn connected(&self, address: String, client: Client, mut bouquets: Vec<Bouquet>) {
-        self.config.borrow_mut().address = address;
-        self.config.borrow().save();
-        *self.client.borrow_mut() = Some(client);
+    /// Remembers a connection that works, for the next run.
+    fn keep_connection(&self, connection: Connection) {
+        let account = connection.account();
+        let mut config = self.config.borrow_mut();
+        let previous = config.has_password.then(|| Account {
+            address: config.address.clone(),
+            user: config.user.clone(),
+        });
+        let has_password = !connection.password.is_empty();
+        let known =
+            previous.as_ref() == Some(&account) && *self.password.borrow() == connection.password;
+        config.address = connection.address;
+        config.user = connection.user;
+        config.has_password = has_password;
+        config.stream_port = connection.stream_port;
+        config.save();
+        self.password.replace(connection.password.clone());
+        if known {
+            return;
+        }
+        background(
+            move || {
+                if let Some(previous) = previous.filter(|p| !has_password || *p != account)
+                    && let Err(e) = password::forget(&previous)
+                {
+                    eprintln!("could not remove the old password: {e}");
+                }
+                if has_password {
+                    password::save(&account, &connection.password)
+                } else {
+                    Ok(())
+                }
+            },
+            |app, saved| {
+                if let Err(e) = saved {
+                    eprintln!("could not save the password: {e}");
+                    app.notify_for(
+                        "The password could not be saved in your computer's password store. \
+                         You will need to enter it again next time."
+                            .into(),
+                        Duration::from_secs(8),
+                    );
+                }
+            },
+        );
+    }
+
+    /// Leaves the receiver page without changing anything.
+    fn cancel_connect(&self) {
+        if !self.window.get_connected() {
+            return; // There is nothing to go back to.
+        }
+        self.attempt.set(self.attempt.get() + 1);
+        self.window.set_connecting(false);
+        self.window.set_setup_page(self.page_after_receiver());
+        self.window.invoke_focus_keys();
+    }
+
+    fn page_after_receiver(&self) -> SetupPage {
+        if self.first_setup.get() {
+            SetupPage::Languages
+        } else {
+            SetupPage::None
+        }
+    }
+
+    fn finish_setup(&self) {
+        self.first_setup.set(false);
+        self.window.set_setup_page(SetupPage::None);
+        self.window.invoke_focus_keys();
+    }
+
+    fn connected(
+        &self,
+        connection: Connection,
+        name: &str,
+        client: Client,
+        mut bouquets: Vec<Bouquet>,
+    ) {
+        self.window
+            .set_receiver(format!("{name} at {}", connection.address).into());
+        self.keep_connection(connection);
+        // Nothing from a previous receiver may stay.
+        if self.client.replace(Some(client)).is_some() {
+            self.control.stop();
+            self.playing.set(None);
+            self.events.borrow_mut().clear();
+            *self.programmes.borrow_mut() = (Programmes::default(), Instant::now());
+            self.close_grid();
+            self.window.set_guide_open(false);
+            self.window.set_menu_open(false);
+            self.window.set_search_open(false);
+        }
+        self.window.set_setup_page(self.page_after_receiver());
         // Channels are often listed in more than one bouquet.
         let distinct: std::collections::HashSet<&str> = bouquets
             .iter()
@@ -141,6 +413,7 @@ impl App {
         let place = channels::locate(&bouquets, &self.config.borrow().channel, FAVOURITES);
         *self.bouquets.borrow_mut() = bouquets;
         self.window.set_connected(true);
+        self.window.set_panel(true);
         self.window.invoke_focus_keys();
         let (bouquet, channel) = place.unwrap_or((start, 0));
         self.show_bouquet(bouquet, channel);
@@ -941,7 +1214,11 @@ impl App {
     }
 
     fn notify(&self, text: String) {
-        *self.notice.borrow_mut() = Some((text, Instant::now() + Duration::from_secs(2)));
+        self.notify_for(text, Duration::from_secs(2));
+    }
+
+    fn notify_for(&self, text: String, time: Duration) {
+        *self.notice.borrow_mut() = Some((text, Instant::now() + time));
         self.update();
     }
 
@@ -1229,7 +1506,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     bolt_media::gpu::allow(config.graphics_card);
     let window = MainWindow::new()?;
-    window.set_address(config.address.as_str().into());
 
     let app = Rc::new(App {
         control: Control::new(audio.as_ref().map(AudioOutput::queue), config.free_tuner),
@@ -1237,6 +1513,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         audio,
         config: RefCell::new(config),
         client: RefCell::default(),
+        first_setup: Cell::new(false),
+        attempt: Cell::new(0),
         bouquets: RefCell::default(),
         bouquet: Cell::new(0),
         events: RefCell::default(),
@@ -1247,6 +1525,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         menu: RefCell::new(Menu::Sound(Vec::new())),
         banner_until: Cell::new(None),
         notice: RefCell::default(),
+        password: RefCell::default(),
     });
     APP.set(Some(app.clone()));
     app.show_settings();
@@ -1261,7 +1540,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let w = &app.window;
     w.on_connect({
         let with = with.clone();
-        move |address| with(&|app| app.connect(address.to_string()))
+        move || with(&|app| app.connect_from_page())
+    });
+    w.on_cancel_connect({
+        let with = with.clone();
+        move || with(&|app| app.cancel_connect())
+    });
+    w.on_find_receivers({
+        let with = with.clone();
+        move || with(&|app| app.find_receivers())
+    });
+    w.on_change_receiver({
+        let with = with.clone();
+        move || with(&|app| app.open_receiver_page())
+    });
+    w.on_finish_setup({
+        let with = with.clone();
+        move || with(&|app| app.finish_setup())
     });
     w.on_tune({
         let with = with.clone();
@@ -1373,8 +1668,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         start_self_test(&self_test, &app, folder.into());
     }
 
-    let address = app.config.borrow().address.clone();
-    app.connect(address);
+    if app.config.borrow().address.is_empty() {
+        app.first_setup.set(true);
+        app.window.set_welcome(true);
+        app.open_receiver_page();
+    } else {
+        app.connect_as_saved();
+    }
     app.window.run()?;
     // Closes the stream before exit, so the receiver frees its tuner.
     APP.set(None);

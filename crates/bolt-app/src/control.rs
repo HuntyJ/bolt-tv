@@ -20,7 +20,8 @@ struct Tune {
 }
 
 pub struct Control {
-    send: Option<Sender<Tune>>,
+    /// Channels to change to. Nothing means to stop.
+    send: Option<Sender<Option<Tune>>>,
     viewer: Arc<Mutex<Option<Viewer>>>,
     /// Whether the receiver may be put in standby to free its tuner.
     free_tuner: Arc<AtomicBool>,
@@ -58,12 +59,20 @@ impl Control {
     ) {
         if let Some(send) = &self.send {
             // Fails only if the thread panicked, which it will have reported.
-            let _ = send.send(Tune {
+            let _ = send.send(Some(Tune {
                 client,
                 channel,
                 sound,
                 subtitle,
-            });
+            }));
+        }
+    }
+
+    /// Ends the stream without starting another.
+    pub fn stop(&self) {
+        if let Some(send) = &self.send {
+            // As in `tune`.
+            let _ = send.send(None);
         }
     }
 
@@ -85,7 +94,7 @@ impl Drop for Control {
 }
 
 fn run(
-    requests: &Receiver<Tune>,
+    requests: &Receiver<Option<Tune>>,
     viewer: &Mutex<Option<Viewer>>,
     audio: Option<Arc<AudioQueue>>,
     free_tuner: &Arc<AtomicBool>,
@@ -98,6 +107,10 @@ fn run(
         }
         // The old stream has to end first: the receiver may have one tuner.
         drop(player.take());
+        let Some(request) = request else {
+            *viewer.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            continue;
+        };
         let Tune {
             client,
             channel,
