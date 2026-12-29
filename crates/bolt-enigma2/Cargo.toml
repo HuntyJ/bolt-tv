@@ -1,0 +1,11 @@
+[package]
+name = "bolt-enigma2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.27"
+ureq = { version = "3.6.1", default-features = false, features = ["json"] }

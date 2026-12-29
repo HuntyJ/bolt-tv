@@ -1,0 +1,742 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod control;
+mod languages;
+mod video_surface;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use bolt_enigma2::{Bouquet, Client, Event};
+use bolt_media::output::AudioOutput;
+use bolt_media::player::{SoundChoice, Status};
+use bolt_media::ts::{Codec, Track};
+use chrono::{Local, TimeZone};
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+
+use config::{Config, SoundTrack};
+use control::Control;
+use video_surface::VideoSurface;
+
+slint::include_modules!();
+
+const BANNER_TIME: Duration = Duration::from_secs(5);
+const GUIDE_REFRESH: Duration = Duration::from_secs(60);
+
+thread_local! {
+    /// Lets results from other threads find the application again.
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+struct App {
+    window: MainWindow,
+    control: Control,
+    audio: Option<AudioOutput>,
+    config: RefCell<Config>,
+    client: RefCell<Option<Client>>,
+    bouquets: RefCell<Vec<Bouquet>>,
+    bouquet: Cell<usize>,
+    /// Current and following programmes by channel.
+    events: RefCell<HashMap<String, Vec<Event>>>,
+    /// Bouquet and channel being watched.
+    playing: Cell<Option<(usize, usize)>>,
+    /// Tracks in the open sound list.
+    sound_tracks: RefCell<Vec<Track>>,
+    banner_until: Cell<Option<Instant>>,
+    notice: RefCell<Option<(String, Instant)>>,
+}
+
+/// Runs `work` on its own thread and `done` with the result on the interface
+/// thread.
+fn background<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(&Rc<App>, T) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let result = work();
+        // Fails only when the application is closing.
+        let _ = slint::invoke_from_event_loop(move || {
+            let app = APP.with_borrow(Clone::clone);
+            if let Some(app) = app {
+                done(&app, result);
+            }
+        });
+    });
+}
+
+impl App {
+    fn connect(&self, address: String) {
+        let address = address.trim().to_owned();
+        if address.is_empty() || self.window.get_connecting() {
+            return;
+        }
+        self.window.set_connecting(true);
+        self.window.set_connect_error("".into());
+        let client = Client::new(&address);
+        background(
+            {
+                let client = client.clone();
+                move || client.bouquets().map_err(|e| e.to_string())
+            },
+            move |app, result| {
+                app.window.set_connecting(false);
+                match result {
+                    Ok(bouquets) if bouquets.is_empty() => {
+                        app.window
+                            .set_connect_error("The receiver has no TV channels".into());
+                    }
+                    Ok(bouquets) => app.connected(address, client, bouquets),
+                    Err(e) => app.window.set_connect_error(e.into()),
+                }
+            },
+        );
+    }
+
+    fn connected(&self, address: String, client: Client, bouquets: Vec<Bouquet>) {
+        self.config.borrow_mut().address = address;
+        self.config.borrow().save();
+        *self.client.borrow_mut() = Some(client);
+        // Channels are often listed in more than one bouquet.
+        let distinct: std::collections::HashSet<&str> = bouquets
+            .iter()
+            .flat_map(|b| &b.channels)
+            .map(|c| c.reference.as_str())
+            .collect();
+        let totals = format!("{} channels in {} bouquets", distinct.len(), bouquets.len());
+        self.window.set_totals(totals.into());
+        let last = self.config.borrow().channel.clone();
+        let place = bouquets.iter().enumerate().find_map(|(b, bouquet)| {
+            let c = bouquet.channels.iter().position(|c| c.reference == last)?;
+            Some((b, c))
+        });
+        *self.bouquets.borrow_mut() = bouquets;
+        self.window.set_connected(true);
+        self.window.invoke_focus_keys();
+        let (bouquet, channel) = place.unwrap_or_default();
+        self.show_bouquet(bouquet, channel);
+        if place.is_some() {
+            self.tune(channel);
+        }
+    }
+
+    fn show_bouquet(&self, bouquet: usize, selected: usize) {
+        self.bouquet.set(bouquet);
+        self.show_channels();
+        self.window.set_selected(selected as i32);
+        self.window.invoke_reveal();
+        self.refresh_events();
+    }
+
+    fn show_channels(&self) {
+        let bouquets = self.bouquets.borrow();
+        let Some(bouquet) = bouquets.get(self.bouquet.get()) else {
+            return;
+        };
+        let events = self.events.borrow();
+        let now = Local::now().timestamp();
+        let rows: Vec<ChannelRow> = bouquet
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(index, channel)| {
+                let (current, next) = now_next(events.get(&channel.reference), now);
+                ChannelRow {
+                    number: index as i32 + 1,
+                    name: channel.name.as_str().into(),
+                    now: current.map_or("", |e| &e.title).into(),
+                    next: next.map_or("", |e| &e.title).into(),
+                    progress: current.map_or(0.0, |e| progress(e, now)),
+                }
+            })
+            .collect();
+        self.window.set_bouquet(bouquet.name.as_str().into());
+        self.window.set_channels(ModelRc::new(VecModel::from(rows)));
+    }
+
+    fn refresh_events(&self) {
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        let wanted = self.bouquet.get();
+        let Some(reference) = self
+            .bouquets
+            .borrow()
+            .get(wanted)
+            .map(|b| b.reference.clone())
+        else {
+            return;
+        };
+        background(
+            move || client.now_next(&reference),
+            move |app, result| match result {
+                Ok(events) => {
+                    let mut by_channel: HashMap<String, Vec<Event>> = HashMap::new();
+                    for event in events {
+                        by_channel
+                            .entry(event.channel.clone())
+                            .or_default()
+                            .push(event);
+                    }
+                    app.events.borrow_mut().extend(by_channel);
+                    if app.bouquet.get() == wanted {
+                        app.show_channels();
+                    }
+                    app.show_playing();
+                }
+                // The channel list still works without programme names.
+                Err(e) => eprintln!("could not load programmes: {e}"),
+            },
+        );
+    }
+
+    fn tune(&self, index: usize) {
+        self.tune_to(self.bouquet.get(), index);
+    }
+
+    fn tune_to(&self, bouquet: usize, index: usize) {
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        let bouquets = self.bouquets.borrow();
+        let Some(channel) = bouquets.get(bouquet).and_then(|b| b.channels.get(index)) else {
+            return;
+        };
+        self.window.set_panel(false);
+        self.window.set_guide_open(false);
+        if self.playing.get() == Some((bouquet, index)) {
+            return;
+        }
+        self.playing.set(Some((bouquet, index)));
+        self.window.set_sound_open(false);
+        let sound = self.sound_choice(&channel.reference);
+        self.control.tune(client, channel.reference.clone(), sound);
+        self.config.borrow_mut().channel = channel.reference.clone();
+        self.config.borrow().save();
+        self.banner_until.set(Some(Instant::now() + BANNER_TIME));
+        drop(bouquets);
+        self.show_playing();
+    }
+
+    fn zap(&self, step: isize) {
+        let Some((bouquet, index)) = self.playing.get() else {
+            return;
+        };
+        let count = self
+            .bouquets
+            .borrow()
+            .get(bouquet)
+            .map_or(0, |b| b.channels.len());
+        if count == 0 {
+            return;
+        }
+        let index = wrap(index, step, count);
+        self.tune_to(bouquet, index);
+        if self.bouquet.get() == bouquet {
+            self.window.set_selected(index as i32);
+            self.window.invoke_reveal();
+        }
+    }
+
+    fn change_bouquet(&self, step: isize) {
+        let count = self.bouquets.borrow().len();
+        if count == 0 {
+            return;
+        }
+        let bouquet = wrap(self.bouquet.get(), step, count);
+        let selected = match self.playing.get() {
+            Some((b, index)) if b == bouquet => index,
+            _ => 0,
+        };
+        self.show_bouquet(bouquet, selected);
+    }
+
+    fn show_playing(&self) {
+        let Some((bouquet, index)) = self.playing.get() else {
+            return;
+        };
+        let bouquets = self.bouquets.borrow();
+        let Some(channel) = bouquets.get(bouquet).and_then(|b| b.channels.get(index)) else {
+            return;
+        };
+        let now = Local::now().timestamp();
+        let events = self.events.borrow();
+        let (current, next) = now_next(events.get(&channel.reference), now);
+        let describe = |e: &Event| format!("{}  {}", clock_time(e.start), e.title);
+        let w = &self.window;
+        w.set_playing_name(channel.name.as_str().into());
+        w.set_playing_now(current.map(describe).unwrap_or_default().into());
+        w.set_playing_next(next.map(describe).unwrap_or_default().into());
+        w.set_playing_progress(current.map_or(0.0, |e| progress(e, now)));
+    }
+
+    /// Opens the guide for a channel in the list, or the one being watched if
+    /// `index` is negative.
+    fn open_guide(&self, index: i32) {
+        let place = match usize::try_from(index) {
+            Ok(index) => Some((self.bouquet.get(), index)),
+            Err(_) => self.playing.get(),
+        };
+        let (Some((bouquet, index)), Some(client)) = (place, self.client.borrow().clone()) else {
+            return;
+        };
+        let bouquets = self.bouquets.borrow();
+        let Some(channel) = bouquets.get(bouquet).and_then(|b| b.channels.get(index)) else {
+            return;
+        };
+        let reference = channel.reference.clone();
+        self.window.set_guide_title(channel.name.as_str().into());
+        self.window.set_guide(ModelRc::default());
+        self.window.set_guide_open(true);
+        let title = channel.name.clone();
+        background(
+            move || client.guide(&reference),
+            move |app, result| {
+                if app.window.get_guide_title() != title.as_str() {
+                    return; // Another channel was opened meanwhile.
+                }
+                match result {
+                    Ok(events) => {
+                        let rows: Vec<GuideRow> = events.iter().map(guide_row).collect();
+                        app.window.set_guide(ModelRc::new(VecModel::from(rows)));
+                    }
+                    Err(e) => app.notify(e.to_string()),
+                }
+            },
+        );
+    }
+
+    fn sound_choice(&self, channel: &str) -> SoundChoice {
+        let config = self.config.borrow();
+        SoundChoice {
+            track: config
+                .channel_sound
+                .get(channel)
+                .map(|t| (t.pid, t.language.clone())),
+            languages: config.audio_languages.clone(),
+        }
+    }
+
+    fn playing_reference(&self) -> Option<String> {
+        let (bouquet, index) = self.playing.get()?;
+        let bouquets = self.bouquets.borrow();
+        let channel = bouquets.get(bouquet)?.channels.get(index)?;
+        Some(channel.reference.clone())
+    }
+
+    /// Lists the sound tracks of the channel being watched.
+    fn open_sound(&self) {
+        let (Some(viewer), Some(reference)) = (self.control.viewer(), self.playing_reference())
+        else {
+            return;
+        };
+        let mut tracks = viewer.tracks();
+        tracks.retain(|t| t.codec.is_audio());
+        if tracks.is_empty() {
+            self.notify("This channel has no sound tracks yet".into());
+            return;
+        }
+        let playing = viewer.audio_track();
+        let automatic = !self.config.borrow().channel_sound.contains_key(&reference);
+        let rows: Vec<SoundRow> = std::iter::once(SoundRow {
+            name: "Automatic".into(),
+            detail: "Use the languages from Settings".into(),
+            playing: false,
+        })
+        .chain(tracks.iter().map(|t| SoundRow {
+            name: sound_name(t).into(),
+            detail: sound_format(t.codec).into(),
+            playing: Some(t.pid) == playing,
+        }))
+        .collect();
+        let current = tracks.iter().position(|t| Some(t.pid) == playing);
+        let selected = match current {
+            Some(index) if !automatic => index as i32 + 1,
+            _ => 0,
+        };
+        *self.sound_tracks.borrow_mut() = tracks;
+        self.window.set_sounds(ModelRc::new(VecModel::from(rows)));
+        self.window.set_sound_selected(selected);
+        self.window.set_sound_open(true);
+    }
+
+    /// Applies an entry of the sound list, and remembers it for the channel.
+    fn choose_sound(&self, index: i32) {
+        self.window.set_sound_open(false);
+        let (Some(viewer), Some(reference)) = (self.control.viewer(), self.playing_reference())
+        else {
+            return;
+        };
+        let track = usize::try_from(index)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| self.sound_tracks.borrow().get(i).cloned());
+        let message = match &track {
+            Some(t) => format!("Sound: {}", sound_name(t)),
+            None => "Sound: automatic".to_owned(),
+        };
+        {
+            let mut config = self.config.borrow_mut();
+            match track {
+                Some(t) => {
+                    let choice = SoundTrack {
+                        pid: t.pid,
+                        language: t.language,
+                    };
+                    config.channel_sound.insert(reference.clone(), choice);
+                }
+                None => {
+                    config.channel_sound.remove(&reference);
+                }
+            }
+            config.save();
+        }
+        viewer.set_sound(self.sound_choice(&reference));
+        self.notify(message);
+    }
+
+    fn change_volume(&self, step: f32) {
+        let volume = (self.config.borrow().volume + step).clamp(0.0, 1.0);
+        self.config.borrow_mut().volume = volume;
+        if let Some(audio) = &self.audio {
+            audio.queue().set_volume(volume);
+        }
+        self.config.borrow().save();
+        self.notify(format!("Volume {:.0}%", volume * 100.0));
+    }
+
+    fn show_settings(&self) {
+        let config = self.config.borrow();
+        let w = &self.window;
+        w.set_languages(ModelRc::new(VecModel::from(languages::choices())));
+        w.set_first_language(languages::index_of(config.audio_languages.first()));
+        w.set_second_language(languages::index_of(config.audio_languages.get(1)));
+        w.set_free_tuner(config.free_tuner);
+    }
+
+    fn apply_settings(&self) {
+        let w = &self.window;
+        let chosen: Vec<String> = [w.get_first_language(), w.get_second_language()]
+            .into_iter()
+            .filter_map(languages::code_at)
+            .collect();
+        self.control.set_free_tuner(w.get_free_tuner());
+        {
+            let mut config = self.config.borrow_mut();
+            config.audio_languages = chosen;
+            config.free_tuner = w.get_free_tuner();
+            config.save();
+        }
+        if let (Some(viewer), Some(reference)) = (self.control.viewer(), self.playing_reference()) {
+            viewer.set_sound(self.sound_choice(&reference));
+        }
+    }
+
+    fn notify(&self, text: String) {
+        *self.notice.borrow_mut() = Some((text, Instant::now() + Duration::from_secs(2)));
+        self.update();
+    }
+
+    /// Refreshes the parts of the interface that change with time.
+    fn update(&self) {
+        let now = Instant::now();
+        self.window
+            .set_clock(Local::now().format("%H:%M").to_string().into());
+        self.window
+            .set_banner(self.banner_until.get().is_some_and(|until| now < until));
+        self.notice.borrow_mut().take_if(|(_, until)| now >= *until);
+        let text = match &*self.notice.borrow() {
+            Some((text, _)) => text.clone(),
+            None => match self.control.viewer().map(|v| v.status()) {
+                Some(Status::Connecting) => "Tuning…".to_owned(),
+                Some(Status::Problem(text)) => text,
+                Some(Status::Playing) | None => String::new(),
+            },
+        };
+        self.window.set_status(text.into());
+    }
+}
+
+fn sound_name(track: &Track) -> &str {
+    track
+        .language
+        .as_deref()
+        .map_or("Unknown language", languages::name)
+}
+
+fn sound_format(codec: Codec) -> &'static str {
+    match codec {
+        Codec::Ac3 => "Dolby Digital",
+        Codec::Eac3 => "Dolby Digital Plus",
+        Codec::AacAdts | Codec::AacLatm => "AAC",
+        _ => "MPEG",
+    }
+}
+
+fn wrap(index: usize, step: isize, count: usize) -> usize {
+    (index as isize + step).rem_euclid(count as isize) as usize
+}
+
+fn now_next(events: Option<&Vec<Event>>, now: i64) -> (Option<&Event>, Option<&Event>) {
+    let events = events.map_or(&[][..], Vec::as_slice);
+    let current = events.iter().find(|e| e.start <= now && now < e.end());
+    let next = events
+        .iter()
+        .filter(|e| e.start > now)
+        .min_by_key(|e| e.start);
+    (current, next)
+}
+
+fn progress(event: &Event, now: i64) -> f32 {
+    ((now - event.start) as f32 / event.duration.max(1) as f32).clamp(0.0, 1.0)
+}
+
+fn clock_time(timestamp: i64) -> String {
+    match Local.timestamp_opt(timestamp, 0).earliest() {
+        Some(time) => time.format("%H:%M").to_string(),
+        None => String::new(),
+    }
+}
+
+fn guide_row(event: &Event) -> GuideRow {
+    let time = match Local.timestamp_opt(event.start, 0).earliest() {
+        Some(time) => time.format("%a %H:%M").to_string(),
+        None => String::new(),
+    };
+    let summary = if event.summary.is_empty() {
+        &event.description
+    } else {
+        &event.summary
+    };
+    GuideRow {
+        time: time.into(),
+        title: event.title.as_str().into(),
+        summary: summary.as_str().into(),
+    }
+}
+
+/// Draws the due picture just before the interface is drawn.
+fn attach_video(app: &Rc<App>) -> Result<(), slint::SetRenderingNotifierError> {
+    let weak = Rc::downgrade(app);
+    let mut surface = None;
+    app.window
+        .window()
+        .set_rendering_notifier(move |state, api| {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            match (state, api) {
+                (
+                    slint::RenderingState::RenderingSetup,
+                    slint::GraphicsAPI::WGPU30 { device, queue, .. },
+                ) => surface = Some(VideoSurface::new(device, queue)),
+                (slint::RenderingState::BeforeRendering, _) => {
+                    let picture = app.control.viewer().and_then(|v| v.picture(Instant::now()));
+                    if let (Some(surface), Some(picture)) = (&mut surface, picture)
+                        && let Some(image) = surface.draw(&picture)
+                    {
+                        app.window.set_video(image);
+                    }
+                }
+                (slint::RenderingState::AfterRendering, _) => {
+                    // Keeps drawing in step with the display while watching.
+                    if app.control.viewer().is_some() {
+                        app.window.window().request_redraw();
+                    }
+                }
+                (slint::RenderingState::RenderingTeardown, _) => surface = None,
+                _ => {}
+            }
+        })
+}
+
+/// Reports playback statistics and saves a picture of the window every three
+/// seconds, five times, then quits. For testing without a person watching.
+fn start_self_test(timer: &Timer, app: &Rc<App>, folder: std::path::PathBuf) {
+    let weak = Rc::downgrade(app);
+    let step = Cell::new(0);
+    timer.start(TimerMode::Repeated, Duration::from_secs(3), move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        step.set(step.get() + 1);
+        if let Some(viewer) = app.control.viewer() {
+            println!(
+                "{} {:?} {:?} sound {:?}",
+                step.get(),
+                viewer.status(),
+                viewer.stats(),
+                viewer.audio_track()
+            );
+        }
+        match app.window.window().take_snapshot() {
+            Ok(image) => {
+                let (w, h) = (image.width(), image.height());
+                let mut data = format!(
+                    "P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+                )
+                .into_bytes();
+                data.extend_from_slice(image.as_bytes());
+                let path = folder.join(format!("{}.pam", step.get()));
+                if let Err(e) = std::fs::write(path, data) {
+                    println!("could not save the picture: {e}");
+                }
+            }
+            Err(e) => println!("could not take a picture: {e}"),
+        }
+        match step.get() {
+            1 => app.open_sound(),
+            2 => {
+                app.choose_sound(2);
+                app.window.set_panel(true);
+            }
+            3 => app.open_guide(-1),
+            4 => app.window.set_settings_open(true),
+            5 => {
+                // Fails only when already quitting.
+                let _ = slint::quit_event_loop();
+            }
+            _ => {}
+        }
+    });
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    slint::BackendSelector::new()
+        .require_wgpu_30(slint::wgpu_30::WGPUConfiguration::default())
+        .select()?;
+
+    let mut config = Config::load();
+    if let Some(address) = std::env::args().nth(1) {
+        config.address = address;
+    }
+    let audio = AudioOutput::open()
+        .inspect_err(|e| eprintln!("playing without sound: {e}"))
+        .ok();
+    if let Some(audio) = &audio {
+        audio.queue().set_volume(config.volume);
+    }
+    let window = MainWindow::new()?;
+    window.set_address(config.address.as_str().into());
+
+    let app = Rc::new(App {
+        control: Control::new(audio.as_ref().map(AudioOutput::queue), config.free_tuner),
+        window,
+        audio,
+        config: RefCell::new(config),
+        client: RefCell::default(),
+        bouquets: RefCell::default(),
+        bouquet: Cell::new(0),
+        events: RefCell::default(),
+        playing: Cell::new(None),
+        sound_tracks: RefCell::default(),
+        banner_until: Cell::new(None),
+        notice: RefCell::default(),
+    });
+    APP.set(Some(app.clone()));
+    app.show_settings();
+    attach_video(&app)?;
+
+    let weak = Rc::downgrade(&app);
+    let with = move |action: &dyn Fn(&App)| {
+        if let Some(app) = weak.upgrade() {
+            action(&app);
+        }
+    };
+    let w = &app.window;
+    w.on_connect({
+        let with = with.clone();
+        move |address| with(&|app| app.connect(address.to_string()))
+    });
+    w.on_tune({
+        let with = with.clone();
+        move |index| with(&|app| app.tune(index.max(0) as usize))
+    });
+    w.on_zap({
+        let with = with.clone();
+        move |step| with(&|app| app.zap(step as isize))
+    });
+    w.on_change_bouquet({
+        let with = with.clone();
+        move |step| with(&|app| app.change_bouquet(step as isize))
+    });
+    w.on_open_guide({
+        let with = with.clone();
+        move |index| with(&|app| app.open_guide(index))
+    });
+    w.on_open_sound({
+        let with = with.clone();
+        move || with(&|app| app.open_sound())
+    });
+    w.on_choose_sound({
+        let with = with.clone();
+        move |index| with(&|app| app.choose_sound(index))
+    });
+    w.on_settings_changed({
+        let with = with.clone();
+        move || with(&|app| app.apply_settings())
+    });
+    w.on_change_volume({
+        let with = with.clone();
+        move |step| with(&|app| app.change_volume(step))
+    });
+
+    let ticker = Timer::default();
+    ticker.start(TimerMode::Repeated, Duration::from_millis(250), {
+        let with = with.clone();
+        move || with(&|app| app.update())
+    });
+    let refresher = Timer::default();
+    refresher.start(TimerMode::Repeated, GUIDE_REFRESH, move || {
+        with(&|app| app.refresh_events());
+    });
+
+    let self_test = Timer::default();
+    if let Some(folder) = std::env::var_os("BOLT_SELF_TEST") {
+        start_self_test(&self_test, &app, folder.into());
+    }
+
+    let address = app.config.borrow().address.clone();
+    app.connect(address);
+    app.window.run()?;
+    // Closes the stream before exit, so the receiver frees its tuner.
+    APP.set(None);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(start: i64, title: &str) -> Event {
+        Event {
+            channel: String::new(),
+            title: title.into(),
+            start,
+            duration: 100,
+            summary: String::new(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn finds_current_and_next_programme() {
+        let events = vec![event(300, "later"), event(100, "now"), event(200, "next")];
+        let titles = |now| {
+            let (a, b) = now_next(Some(&events), now);
+            (a.map(|e| e.title.as_str()), b.map(|e| e.title.as_str()))
+        };
+        assert_eq!(titles(150), (Some("now"), Some("next")));
+        assert_eq!(titles(50), (None, Some("now")));
+        assert_eq!(titles(350), (Some("later"), None));
+        assert_eq!(now_next(None, 0), (None, None));
+    }
+
+    #[test]
+    fn channel_steps_wrap_around() {
+        assert_eq!(wrap(0, -1, 5), 4);
+        assert_eq!(wrap(4, 1, 5), 0);
+    }
+}

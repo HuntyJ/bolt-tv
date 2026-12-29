@@ -1,0 +1,14 @@
+[package]
+name = "bolt-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cpal = "0.18.2"
+filmcraft-ac3 = "0.9.0"
+rust_h264 = "0.6.1"
+rust_h265 = "0.5.0"
+rusty_aac = "2.3.1"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp2"] }
+thiserror = "2.0.27"
