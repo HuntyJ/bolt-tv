@@ -92,6 +92,8 @@ def main():
     environment = os.environ | {
         "BOLT_SELF_TEST": str(pictures.resolve()),
         "BOLT_SELF_TEST_KEYS": ";;g;Esc s",
+        # Build servers have no graphics card.
+        "SLINT_WGPU_CPU": "1",
     }
     result = subprocess.run(
         [app], env=environment, timeout=120, capture_output=True, text=True, errors="replace"
