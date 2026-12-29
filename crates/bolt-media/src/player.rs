@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -32,6 +32,12 @@ const SOUNDLESS_UNITS: u32 = 100;
 /// Waiting pictures this late are dropped, so that a hidden window, which draws
 /// nothing, does not hold up decoding.
 const STALE: i64 = SECOND / 2;
+/// How long before its time a decoder gets told to show a picture it keeps. It
+/// needs to know at least a refresh of the screen or two in advance.
+const NOTICE: i64 = SECOND / 20;
+/// How often to look for pictures that a decoder has finished. Only those on
+/// Android work on their own.
+const COLLECT: Duration = Duration::from_millis(if cfg!(target_os = "android") { 5 } else { 1000 });
 
 pub type StopFn = Box<dyn Fn() + Send>;
 /// Opens the stream. It must hand over a way to interrupt it before blocking.
@@ -71,6 +77,18 @@ pub struct Stats {
     pub decode_errors: u64,
     /// Whether the graphics card decodes the picture.
     pub graphics_card: bool,
+}
+
+/// Where the pictures go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Output {
+    /// There are none yet.
+    Nothing,
+    /// To whoever asks for them with [`Viewer::picture`].
+    Viewer,
+    /// To the screen, by the decoder itself. The shape is width over height,
+    /// when the stream says so.
+    Screen(Option<f32>),
 }
 
 struct Shared {
@@ -116,6 +134,7 @@ pub struct Player {
     shared: Arc<Shared>,
     audio: Option<Arc<AudioQueue>>,
     reader: Option<JoinHandle<()>>,
+    presenter: Option<JoinHandle<()>>,
 }
 
 /// Read access to a player from the interface thread.
@@ -155,10 +174,19 @@ impl Player {
             let (shared, audio) = (shared.clone(), audio.clone());
             std::thread::spawn(move || read_loop(&open, &shared, audio.as_deref()))
         };
+        // Only Android has decoders that show pictures themselves.
+        let presenter = cfg!(target_os = "android").then(|| {
+            let viewer = Viewer {
+                shared: shared.clone(),
+                audio: audio.clone(),
+            };
+            std::thread::spawn(move || viewer.present())
+        });
         Self {
             shared,
             audio,
             reader: Some(reader),
+            presenter,
         }
     }
 
@@ -177,11 +205,14 @@ impl Drop for Player {
             interrupt();
         }
         // Taking the lock makes sure a decoder about to wait sees the flag.
-        drop(lock(&self.shared.frames));
+        lock(&self.shared.frames).ready.clear();
         self.shared.room.notify_all();
-        if let Some(reader) = self.reader.take() {
+        for thread in [self.reader.take(), self.presenter.take()]
+            .into_iter()
+            .flatten()
+        {
             // A panic was already reported by the thread itself.
-            let _ = reader.join();
+            let _ = thread.join();
         }
         if let Some(audio) = &self.audio {
             audio.clear();
@@ -231,16 +262,106 @@ impl Viewer {
         }
     }
 
-    /// The picture due at `now`, or `None` if it is already on screen.
-    pub fn picture(&self, now: Instant) -> Option<Picture> {
-        let mut guard = lock(&self.shared.frames);
-        let f = &mut *guard;
+    pub fn output(&self) -> Output {
+        let f = lock(&self.shared.frames);
+        let current = f.current.as_ref().map(|c| &c.frame);
+        match f.ready.front().or(current) {
+            None => Output::Nothing,
+            Some(frame) if frame.kept.is_some() => Output::Screen(frame.aspect),
+            Some(_) => Output::Viewer,
+        }
+    }
+
+    /// The time in the broadcast at `now`, or `None` while sound is buffering.
+    fn clock(&self, f: &mut Frames, now: Instant) -> Option<i64> {
         let sound = self.audio.as_ref().and_then(|a| a.clock(now));
-        let clock = match sound {
+        match sound {
             Some(clock) => Some(clock),
             None if self.shared.silent.load(Ordering::Relaxed) => f.own_clock(now),
             None => None,
+        }
+    }
+
+    /// Holds sound back if pictures keep coming this much too late.
+    fn note_lateness(&self, f: &mut Frames, lateness: i64) {
+        if lateness > SECOND / 10 && lateness < 10 * SECOND {
+            f.late += 1;
+            if f.late >= LATE_LIMIT {
+                f.late = 0;
+                if let Some(audio) = &self.audio {
+                    audio.hold(lateness + SECOND / 10);
+                }
+            }
+        } else {
+            f.late = 0;
+        }
+    }
+
+    /// Tells the decoder when to show the pictures that it keeps, until the
+    /// player stops.
+    fn present(&self) {
+        let mut steady = Steady::default();
+        while !self.shared.stop.load(Ordering::SeqCst) {
+            let wait = self.present_due(&mut steady, Instant::now());
+            std::thread::sleep(wait);
+        }
+    }
+
+    /// Returns how long to wait before the next call.
+    fn present_due(&self, steady: &mut Steady, now: Instant) -> Duration {
+        const LONGEST: Duration = Duration::from_millis(10);
+        let mut guard = lock(&self.shared.frames);
+        let f = &mut *guard;
+        if f.ready.front().is_none_or(|front| front.kept.is_none()) {
+            return LONGEST;
+        }
+        let clock = self.clock(f, now).map(|clock| steady.smooth(clock, now));
+        f.clock = clock;
+        let Some(clock) = clock else {
+            // Sound is still buffering: show the first picture straight away.
+            if f.current.is_none() {
+                f.show_kept(now);
+                self.shared.room.notify_all();
+            }
+            return LONGEST;
         };
+        while let Some(front) = f.ready.front()
+            && front.kept.is_some()
+        {
+            let early = front.pts.unwrap_or(clock) - clock;
+            // Far in the future means the timestamps jumped, not that it is
+            // early.
+            if (NOTICE..3 * SECOND).contains(&early) {
+                return ticks_to_time(early - NOTICE).clamp(Duration::from_millis(1), LONGEST);
+            }
+            self.shared.room.notify_all();
+            let next = f.ready.get(1).and_then(|next| next.pts);
+            if early < 0 && next.is_some_and(|next| next <= clock) {
+                f.ready.pop_front();
+                f.stats.skipped += 1;
+                continue;
+            }
+            self.note_lateness(f, -early);
+            let ahead = if early < 3 * SECOND { early.max(0) } else { 0 };
+            f.show_kept(now + ticks_to_time(ahead));
+        }
+        LONGEST
+    }
+
+    /// The picture due at `now`, or `None` if it is already on screen or the
+    /// decoder shows it.
+    pub fn picture(&self, now: Instant) -> Option<Picture> {
+        let mut guard = lock(&self.shared.frames);
+        let f = &mut *guard;
+        let current = f.current.as_ref().map(|c| &c.frame);
+        if f.ready
+            .front()
+            .or(current)
+            .is_some_and(|frame| frame.kept.is_some())
+        {
+            return None;
+        }
+        let clock = self.clock(f, now);
         f.clock = clock;
         let Some(clock) = clock else {
             // Sound is still buffering: show the first picture straight away.
@@ -273,17 +394,7 @@ impl Viewer {
         }
         if let Some(frame) = next {
             self.shared.room.notify_all();
-            if lateness > SECOND / 10 && lateness < 10 * SECOND {
-                f.late += 1;
-                if f.late >= LATE_LIMIT {
-                    f.late = 0;
-                    if let Some(audio) = &self.audio {
-                        audio.hold(lateness + SECOND / 10);
-                    }
-                }
-            } else {
-                f.late = 0;
-            }
+            self.note_lateness(f, lateness);
             f.stats.shown += 1;
             let picture = Picture {
                 second_field: frame.is_second_field(clock),
@@ -301,7 +412,51 @@ impl Viewer {
     }
 }
 
+fn ticks_to_time(ticks: i64) -> Duration {
+    Duration::from_micros(ticks.max(0) as u64 * 100 / 9)
+}
+
+/// Evens out the clock of the sound, which wavers by some milliseconds. Pictures
+/// timed with it directly would miss a refresh of the screen now and then.
+#[derive(Default)]
+struct Steady {
+    at: Option<(i64, Instant)>,
+}
+
+impl Steady {
+    /// Anything more is a jump, to be followed at once.
+    const MOST: i64 = SECOND / 25;
+
+    fn smooth(&mut self, clock: i64, now: Instant) -> i64 {
+        let expected = self.at.map(|(clock, at)| {
+            clock + (now.saturating_duration_since(at).as_micros() as i64) * 9 / 100
+        });
+        let clock = match expected {
+            Some(expected) if (clock - expected).abs() < Self::MOST => {
+                expected + (clock - expected) / 32
+            }
+            _ => clock,
+        };
+        self.at = Some((clock, now));
+        clock
+    }
+}
+
 impl Frames {
+    fn show_kept(&mut self, at: Instant) {
+        let Some(frame) = self.ready.pop_front() else {
+            return;
+        };
+        if let Some(kept) = &frame.kept {
+            kept.show(at);
+        }
+        self.stats.shown += 1;
+        self.current = Some(Picture {
+            frame,
+            second_field: false,
+        });
+    }
+
     /// Drops pictures nobody collected in time. Returns whether any were.
     fn drop_stale(&mut self, clock: i64) -> bool {
         let before = self.ready.len();
@@ -687,7 +842,21 @@ fn video_loop(units: Receiver<Unit>, shared: &Shared, audio: Option<&AudioQueue>
     let mut out = Vec::new();
     let mut counted = 0;
     let mut hurry = false;
-    for unit in units {
+    loop {
+        // Pictures become ready between units as well.
+        let unit = match units.recv_timeout(COLLECT) {
+            Ok(unit) => unit,
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some((_, decoder)) = &mut decoder {
+                    decoder.collect(&mut out);
+                }
+                if !hand_over(&mut out, shared, audio) {
+                    return;
+                }
+                continue;
+            }
+        };
         let waiting = shared.waiting.fetch_sub(1, Ordering::SeqCst) - 1;
         if decoder
             .as_ref()
@@ -708,33 +877,42 @@ fn video_loop(units: Receiver<Unit>, shared: &Shared, audio: Option<&AudioQueue>
         shared
             .graphics_card
             .store(decoder.on_graphics_card(), Ordering::Relaxed);
-        for frame in out.drain(..) {
-            let mut frames = lock(&shared.frames);
-            while frames.ready.len() >= READY_FRAMES {
-                if shared.stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                if let Some(clock) = audio.and_then(|a| a.clock(Instant::now()))
-                    && frames.drop_stale(clock)
-                {
-                    break;
-                }
-                (frames, _) = shared
-                    .room
-                    .wait_timeout(frames, Duration::from_millis(50))
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            if shared.stop.load(Ordering::SeqCst) {
-                return;
-            }
-            frames.ready.push_back(Arc::new(frame));
-            drop(frames);
-            let mut status = lock(&shared.status);
-            if *status != Status::Playing {
-                *status = Status::Playing;
-            }
+        if !hand_over(&mut out, shared, audio) {
+            return;
         }
     }
+}
+
+/// Passes frames on as soon as there is room. Returns `false` if the player
+/// stops.
+fn hand_over(out: &mut Vec<Frame>, shared: &Shared, audio: Option<&AudioQueue>) -> bool {
+    for frame in out.drain(..) {
+        let mut frames = lock(&shared.frames);
+        while frames.ready.len() >= READY_FRAMES {
+            if shared.stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            if let Some(clock) = audio.and_then(|a| a.clock(Instant::now()))
+                && frames.drop_stale(clock)
+            {
+                break;
+            }
+            (frames, _) = shared
+                .room
+                .wait_timeout(frames, Duration::from_millis(50))
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if shared.stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        frames.ready.push_back(Arc::new(frame));
+        drop(frames);
+        let mut status = lock(&shared.status);
+        if *status != Status::Playing {
+            *status = Status::Playing;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -753,6 +931,7 @@ mod tests {
             lower_first: false,
             aspect: None,
             pts: Some(pts),
+            kept: None,
         })
     }
 

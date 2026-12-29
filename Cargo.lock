@@ -461,8 +461,10 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "bolt-app",
+ "bolt-media",
  "i-slint-core",
  "i-slint-renderer-femtovg",
+ "jni",
  "ndk",
  "raw-window-handle",
  "slint",
@@ -504,6 +506,7 @@ dependencies = [
  "bytemuck",
  "cpal",
  "filmcraft-mpeg2v",
+ "libc",
  "ndk",
  "oxideav-ac3",
  "oxideav-core",

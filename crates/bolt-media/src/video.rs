@@ -26,6 +26,8 @@ pub struct Frame {
     pub aspect: Option<f32>,
     /// 90 kHz ticks.
     pub pts: Option<i64>,
+    /// Set if the decoder shows the picture itself. The planes are empty then.
+    pub kept: Option<gpu::Kept>,
 }
 
 /// One plane of a picture. Above 8 bits, each sample takes two bytes.
@@ -105,6 +107,8 @@ impl Colour {
 /// Decodes one access unit at a time, returning frames in display order.
 pub trait VideoDecoder: Send {
     fn decode(&mut self, data: &[u8], pts: Option<i64>, out: &mut Vec<Frame>);
+    /// Returns frames that became ready since the last call.
+    fn collect(&mut self, _out: &mut Vec<Frame>) {}
     fn flush(&mut self, out: &mut Vec<Frame>);
     /// Pieces of the stream that could not be decoded.
     fn errors(&self) -> u64;
@@ -288,7 +292,7 @@ impl Helper {
     /// Decides at the first starting point whether to use the graphics card.
     fn choose(&mut self, size: (u32, u32)) {
         if self.try_card && self.card.is_none() {
-            self.card = gpu::open(self.codec, size);
+            self.card = gpu::open(self.codec, size, true);
             self.try_card = self.card.is_some();
         }
     }
@@ -308,6 +312,15 @@ impl Helper {
             (self.card, self.try_card) = (None, false);
         }
         Some((pictures, result))
+    }
+
+    fn collect(&mut self) -> Vec<gpu::Picture> {
+        let mut pictures = Vec::new();
+        if let Some(card) = &mut self.card {
+            // The next unit will meet the same failure.
+            let _ = card.collect(&mut pictures);
+        }
+        pictures
     }
 
     /// Decoding can only go on at a starting point after this.
@@ -361,6 +374,7 @@ impl H264 {
                 planes: [f.y, f.u, f.v].map(Samples::Bytes),
                 bit_depth: f.bit_depth,
                 pts: self.timestamps.pop(f.pic_order_cnt),
+                kept: None,
             };
             self.show(picture, out);
         }
@@ -378,6 +392,7 @@ impl H264 {
                 lower_first: false,
                 aspect: self.aspect,
                 pts: f.pts,
+                kept: f.kept,
             });
         }
     }
@@ -450,6 +465,12 @@ impl VideoDecoder for H264 {
         }
     }
 
+    fn collect(&mut self, out: &mut Vec<Frame>) {
+        for picture in self.helper.collect() {
+            self.show(picture, out);
+        }
+    }
+
     fn flush(&mut self, out: &mut Vec<Frame>) {
         let restarts = self.on_graphics_card();
         for picture in self.helper.finish() {
@@ -519,7 +540,7 @@ impl Hevc {
     /// card is only possible at a key picture.
     fn choose_engine(&mut self, key: bool, pts: Option<i64>, out: &mut Vec<Frame>) {
         if self.try_card && key && !self.on_graphics_card() {
-            if let Some(card) = gpu::open(Codec::Hevc, self.sequence.size) {
+            if let Some(card) = gpu::open(Codec::Hevc, self.sequence.size, !self.sequence.fields) {
                 self.flush(out);
                 self.start = Start::default();
                 self.start.accept(true, pts);
@@ -592,6 +613,7 @@ impl Hevc {
             }),
             bit_depth: f.bit_depth,
             pts,
+            kept: None,
         };
         self.emit(picture, out);
     }
@@ -616,6 +638,7 @@ impl Hevc {
                 .sample
                 .and_then(|sample| shape::aspect((f.width, height), sample)),
             pts: f.pts,
+            kept: f.kept,
         };
         if fields {
             out.extend(self.pairs.join(frame));
@@ -765,6 +788,17 @@ impl VideoDecoder for Hevc {
         }
     }
 
+    fn collect(&mut self, out: &mut Vec<Frame>) {
+        if let Engine::Card(card) = &mut self.engine {
+            let mut pictures = Vec::new();
+            // The next unit will meet the same failure.
+            let _ = card.collect(&mut pictures);
+            for picture in pictures {
+                self.emit(picture, out);
+            }
+        }
+    }
+
     /// Decoding can only go on at a starting point after this.
     fn flush(&mut self, out: &mut Vec<Frame>) {
         match std::mem::replace(&mut self.engine, Engine::None) {
@@ -828,6 +862,7 @@ struct Mpeg2 {
     start: Start,
     /// When the next frame is due if the stream does not say.
     next: Option<i64>,
+    card_times: CardTimes,
     errors: u64,
 }
 
@@ -873,6 +908,43 @@ impl Scans {
     }
 }
 
+/// Fills in timestamps that are missing or repeated. The hardware decides how
+/// many pictures it makes: some turn each interlaced frame into two.
+#[derive(Default)]
+struct CardTimes {
+    /// As the hardware gave it.
+    given: Option<i64>,
+    last: Option<i64>,
+    /// Time from one picture to the next.
+    step: Option<i64>,
+}
+
+impl CardTimes {
+    /// The longest time that one picture is shown for.
+    const LONGEST: i64 = 6000;
+
+    fn fill(&mut self, pts: Option<i64>) -> Option<i64> {
+        let time = match pts.filter(|pts| self.given != Some(*pts)) {
+            Some(pts) => {
+                let step = self.given.map(|given| pts - given);
+                self.step = step
+                    .filter(|step| (1..=Self::LONGEST).contains(step))
+                    .or(self.step);
+                self.given = Some(pts);
+                // What was filled in may have gone too far.
+                match self.last {
+                    Some(last) if (last - 90_000..=last).contains(&pts) => last + 1,
+                    _ => pts,
+                }
+            }
+            // Half a frame at 25 frames a second, until there is a better guess.
+            None => self.last? + self.step.unwrap_or(1800),
+        };
+        self.last = Some(time);
+        self.last
+    }
+}
+
 impl Default for Mpeg2 {
     fn default() -> Self {
         Self {
@@ -882,6 +954,7 @@ impl Default for Mpeg2 {
             decoder: filmcraft_mpeg2v::Decoder::default(),
             start: Start::default(),
             next: None,
+            card_times: CardTimes::default(),
             errors: 0,
         }
     }
@@ -915,12 +988,14 @@ impl Mpeg2 {
                 lower_first: !p.progressive_frame && !p.top_field_first,
                 extra_field: p.repeat_first_field,
             };
+            let pts = self.time(p.pts, p.info.frame_rate, scan.extra_field);
             let picture = gpu::Picture {
                 width: p.width,
                 height: p.height,
                 planes: [p.y, p.cb, p.cr].map(Samples::Bytes),
                 bit_depth: 8,
-                pts: Some(p.pts),
+                pts,
+                kept: None,
             };
             if p.chroma == filmcraft_mpeg2v::ChromaFormat::Yuv420 {
                 self.show(picture, scan, &p.info, out);
@@ -932,8 +1007,9 @@ impl Mpeg2 {
         let Some(info) = self.info.clone() else {
             return;
         };
-        for picture in pictures {
+        for mut picture in pictures {
             let scan = self.scans.take(picture.pts);
+            picture.pts = self.card_times.fill(picture.pts);
             self.show(picture, scan, &info, out);
         }
     }
@@ -945,11 +1021,7 @@ impl Mpeg2 {
         info: &filmcraft_mpeg2v::SequenceInfo,
         out: &mut Vec<Frame>,
     ) {
-        let pts = self.time(
-            p.pts.unwrap_or(Self::NONE),
-            info.frame_rate,
-            scan.extra_field,
-        );
+        let pts = p.pts;
         if !self.start.shows(pts) {
             return;
         }
@@ -966,6 +1038,7 @@ impl Mpeg2 {
             aspect: (aspect.0 > 0 && aspect.1 > 0).then_some(aspect.0 as f32 / aspect.1 as f32),
             pts,
             planes: p.planes,
+            kept: p.kept,
             colour: Colour::usual(p.height),
         });
     }
@@ -1001,6 +1074,11 @@ impl VideoDecoder for Mpeg2 {
             Ok(pictures) => self.emit(pictures, out),
             Err(_) => self.errors += 1,
         }
+    }
+
+    fn collect(&mut self, out: &mut Vec<Frame>) {
+        let pictures = self.helper.collect();
+        self.emit_from_card(pictures, out);
     }
 
     fn flush(&mut self, out: &mut Vec<Frame>) {
@@ -1156,6 +1234,32 @@ mod tests {
         assert_eq!(d.time(90_000, rate, false), Some(90_000));
     }
 
+    #[test]
+    fn follows_the_pace_of_the_hardware() {
+        let filled = |given: &[Option<i64>]| {
+            let mut times = CardTimes::default();
+            given
+                .iter()
+                .map(|pts| times.fill(*pts).unwrap_or(-1))
+                .collect::<Vec<_>>()
+        };
+        // Two pictures for each interlaced frame.
+        assert_eq!(
+            filled(&[Some(0), Some(0), Some(3600), Some(5400), Some(7200)]),
+            [0, 1800, 3600, 5400, 7200]
+        );
+        // One for each, with a time missing and one repeated.
+        assert_eq!(
+            filled(&[None, Some(0), Some(3600), None, Some(10_800), Some(10_800)]),
+            [-1, 0, 3600, 7200, 10_800, 14_400]
+        );
+        // Going too far must not last.
+        assert_eq!(
+            filled(&[Some(0), Some(3600), Some(3600), Some(7200), Some(10_800)]),
+            [0, 3600, 7200, 7201, 10_800]
+        );
+    }
+
     /// A field two samples wide and two lines high, in a frame of four lines.
     fn field(pts: i64, value: u8) -> Frame {
         Frame {
@@ -1168,6 +1272,7 @@ mod tests {
             lower_first: false,
             aspect: None,
             pts: Some(pts),
+            kept: None,
         }
     }
 

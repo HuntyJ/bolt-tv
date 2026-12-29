@@ -265,6 +265,7 @@ mod tests {
             lower_first: false,
             aspect: None,
             pts: None,
+            kept: None,
         };
         assert!(is_drawable(&frame, 8192));
         assert!(!is_drawable(&frame, 2));

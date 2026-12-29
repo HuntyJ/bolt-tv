@@ -5,7 +5,9 @@
 //! not take this stream. Callers have to be ready to decode on the processor
 //! instead.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::ts::Codec;
 use crate::video::Samples;
@@ -17,6 +19,9 @@ mod platform;
 #[path = "gpu/vulkan.rs"]
 mod platform;
 
+#[cfg(target_os = "android")]
+pub use platform::{Screen, set_screen};
+
 static ALLOWED: AtomicBool = AtomicBool::new(true);
 
 /// Whether to use the graphics card where possible, from the next channel on.
@@ -24,13 +29,37 @@ pub fn allow(allowed: bool) {
     ALLOWED.store(allowed, Ordering::SeqCst);
 }
 
-/// A decoded picture in ordinary memory.
+/// A picture that the decoder keeps, to put it on the screen by itself. It never
+/// passes through ordinary memory. Dropping this without showing it leaves the
+/// picture out.
+#[derive(Clone)]
+pub struct Kept(Arc<dyn Show>);
+
+pub(crate) trait Show: Send + Sync {
+    fn show(&self, at: Instant);
+}
+
+impl Kept {
+    /// Puts the picture on the screen at this time. Works only once.
+    pub(crate) fn show(&self, at: Instant) {
+        self.0.show(at);
+    }
+}
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kept")
+    }
+}
+
+/// A decoded picture. The planes are empty if the decoder keeps it.
 pub(crate) struct Picture {
     pub width: u32,
     pub height: u32,
     pub planes: [Samples; 3],
     pub bit_depth: u8,
     pub pts: Option<i64>,
+    pub kept: Option<Kept>,
 }
 
 /// The graphics card cannot go on with this stream.
@@ -48,18 +77,23 @@ pub(crate) trait Card: Send {
         size: (u32, u32),
         out: &mut Vec<Picture>,
     ) -> Result<(), GivenUp>;
+    /// Returns pictures that became ready since.
+    fn collect(&mut self, _out: &mut Vec<Picture>) -> Result<(), GivenUp> {
+        Ok(())
+    }
     /// Returns the pictures still held back. Nothing can be decoded after this.
     fn finish(&mut self, out: &mut Vec<Picture>);
     /// Pieces of the stream that could not be decoded.
     fn errors(&self) -> u64;
 }
 
-/// Returns `None` where only the processor can decode this.
-pub(crate) fn open(codec: Codec, size: (u32, u32)) -> Option<Box<dyn Card>> {
+/// Returns `None` where only the processor can decode this. With `whole`, each
+/// picture is complete, so that the decoder may put it on the screen by itself.
+pub(crate) fn open(codec: Codec, size: (u32, u32), whole: bool) -> Option<Box<dyn Card>> {
     if !ALLOWED.load(Ordering::SeqCst) {
         return None;
     }
-    platform::open(codec, size)
+    platform::open(codec, size, whole)
 }
 
 /// Decides when bad reception must be something worse.

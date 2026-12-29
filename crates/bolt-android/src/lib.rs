@@ -2,6 +2,8 @@
 //! remote controls, keyboards and fingers do.
 #![cfg(target_os = "android")]
 
+mod screen;
+
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -10,6 +12,7 @@ use std::time::Duration;
 
 use android_activity::input::{InputEvent, KeyAction, KeyMapChar, Keycode, MotionAction};
 use android_activity::{AndroidApp, AndroidAppWaker, InputStatus, MainEvent, PollEvent};
+use bolt_media::gpu::{Screen, set_screen};
 use i_slint_core::graphics::wgpu_30::SurfaceTarget;
 use i_slint_renderer_femtovg::wgpu::WGPUBackend;
 use i_slint_renderer_femtovg::{FemtoVGRenderer, FemtoVGRendererExt};
@@ -23,14 +26,26 @@ use slint::platform::{
 };
 use slint::{EventLoopError, LogicalPosition, PhysicalSize, PlatformError, SharedString, Window};
 
+use screen::Behind;
+
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
     if let Some(folder) = app.internal_data_path() {
         bolt_app::set_folder(folder);
     }
     bolt_app::set_television(app.config().ui_mode_type() == UiModeType::Television);
+    set_screen(Screen::Coming);
+    let behind = Behind::new(app.clone());
+    let window = AndroidWindow::new(app.clone(), behind.clone());
+    let scale = Rc::downgrade(&window);
+    bolt_app::on_video_moved(move |area| {
+        if let Some(window) = scale.upgrade() {
+            let scale = window.window.scale_factor();
+            behind.place(area.map(|length| (length * scale).round() as i32));
+        }
+    });
     let platform = AndroidPlatform {
-        window: AndroidWindow::new(app.clone()),
+        window,
         jobs: Jobs::default(),
         app,
     };
@@ -67,6 +82,10 @@ impl Platform for AndroidPlatform {
             } else if self.window.window.has_active_animations() {
                 let frame = Duration::from_millis(10);
                 timeout = Some(timeout.map_or(frame, |t| t.min(frame)));
+            }
+            if self.window.awaits_screen() {
+                let soon = Duration::from_millis(20);
+                timeout = Some(timeout.map_or(soon, |t| t.min(soon)));
             }
             let mut result = Ok(ControlFlow::Continue(()));
             self.app.poll_events(timeout, |event| {
@@ -135,6 +154,9 @@ struct AndroidWindow {
     /// Whether there is something to draw on. Not while in the background.
     visible: Cell<bool>,
     redraw: Cell<bool>,
+    behind: Behind,
+    /// Whether decoders have been given the surface behind this one.
+    has_screen: Cell<bool>,
     /// The finger that acts as the pointer.
     finger: Cell<Option<i32>>,
     /// Text of the keys held down, for when they are released.
@@ -160,7 +182,7 @@ impl WindowAdapter for AndroidWindow {
 }
 
 impl AndroidWindow {
-    fn new(app: AndroidApp) -> Rc<Self> {
+    fn new(app: AndroidApp, behind: Behind) -> Rc<Self> {
         Rc::<Self>::new_cyclic(|this| Self {
             app,
             window: Window::new(this.clone()),
@@ -168,9 +190,24 @@ impl AndroidWindow {
             size: Cell::default(),
             visible: Cell::new(false),
             redraw: Cell::new(true),
+            behind,
+            has_screen: Cell::new(false),
             finger: Cell::new(None),
             held: RefCell::default(),
         })
+    }
+
+    /// Passes the surface for the picture on once it exists. Returns whether it
+    /// is still missing.
+    fn awaits_screen(&self) -> bool {
+        if self.visible.get()
+            && !self.has_screen.get()
+            && let Some(screen) = self.behind.window()
+        {
+            set_screen(Screen::Here(screen));
+            self.has_screen.set(true);
+        }
+        self.visible.get() && !self.has_screen.get()
     }
 
     fn handle(&self, event: &MainEvent) -> Result<ControlFlow<()>, PlatformError> {
@@ -179,6 +216,9 @@ impl AndroidWindow {
             MainEvent::TerminateWindow { .. } => {
                 // The surface must be gone when this returns.
                 self.visible.set(false);
+                self.has_screen.set(false);
+                set_screen(Screen::Coming);
+                bolt_app::set_shown(false);
                 self.renderer.clear_graphics_context()?;
             }
             MainEvent::WindowResized { .. }
@@ -211,10 +251,11 @@ impl AndroidWindow {
                 SurfaceTarget::WindowHandle(Box::new(Handle(native))),
                 size,
                 None,
-                false,
+                true,
             )
             .map_err(|e| PlatformError::Other(e.to_string()))?;
         self.visible.set(true);
+        bolt_app::set_shown(true);
         self.fit()
     }
 

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use bolt_enigma2::{Bouquet, Channel, Client, Event};
 use bolt_media::output::AudioOutput;
-use bolt_media::player::{SoundChoice, Status};
+use bolt_media::player::{Output, SoundChoice, Status};
 use bolt_media::subtitle::{self, Content};
 use bolt_media::ts::{Codec, Track};
 use chrono::{Local, TimeZone};
@@ -49,9 +49,28 @@ pub fn set_television(television: bool) {
     TELEVISION.store(television, Ordering::Relaxed);
 }
 
+/// Receives left, top, width and height of the picture.
+type Mover = Box<dyn Fn([f32; 4])>;
+
 thread_local! {
+    static MOVER: RefCell<Option<Mover>> = const { RefCell::new(None) };
     /// Lets results from other threads find the application again.
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+/// Sets what to do when the picture moves within the window, in logical pixels.
+/// Must be called in the thread of the interface, before [`run`].
+pub fn on_video_moved(action: impl Fn([f32; 4]) + 'static) {
+    MOVER.set(Some(Box::new(action)));
+}
+
+/// Says whether the interface can be seen at all. While it cannot, the channel
+/// stops, which leaves the tuner to others. Must be called in the thread of the
+/// interface.
+pub fn set_shown(shown: bool) {
+    if let Some(app) = APP.with_borrow(Clone::clone) {
+        app.set_shown(shown);
+    }
 }
 
 /// Entries that follow the fixed ones at the top of a menu.
@@ -119,6 +138,8 @@ struct App {
     grid: Cell<Option<View>>,
     /// Bouquet and channel being watched.
     playing: Cell<Option<Place>>,
+    /// Whether the channel has to wait until the interface can be seen.
+    hidden: Cell<bool>,
     /// Channels in the open search.
     results: RefCell<Vec<Place>>,
     /// What the open menu offers.
@@ -520,8 +541,13 @@ impl App {
         let Some(client) = self.client.borrow().clone() else {
             return;
         };
-        let bouquets = self.bouquets.borrow();
-        let Some(channel) = bouquets.get(bouquet).and_then(|b| b.channels.get(index)) else {
+        let Some(channel) = self
+            .bouquets
+            .borrow()
+            .get(bouquet)
+            .and_then(|b| b.channels.get(index))
+            .map(|channel| channel.reference.clone())
+        else {
             return;
         };
         self.window.set_panel(false);
@@ -532,15 +558,62 @@ impl App {
         }
         self.playing.set(Some((bouquet, index)));
         self.window.set_menu_open(false);
-        let sound = self.sound_choice(&channel.reference);
-        let subtitle = self.subtitle_choice(&channel.reference);
-        self.control
-            .tune(client, channel.reference.clone(), sound, subtitle);
-        self.config.borrow_mut().channel = channel.reference.clone();
+        self.start_channel(client, channel.clone());
+        self.config.borrow_mut().channel = channel;
         self.config.borrow().save();
         self.banner_until.set(Some(Instant::now() + BANNER_TIME));
-        drop(bouquets);
         self.show_playing();
+    }
+
+    fn start_channel(&self, client: Client, channel: String) {
+        if self.hidden.get() {
+            return;
+        }
+        let sound = self.sound_choice(&channel);
+        let subtitle = self.subtitle_choice(&channel);
+        self.control.tune(client, channel, sound, subtitle);
+    }
+
+    fn set_shown(&self, shown: bool) {
+        if self.hidden.replace(!shown) != shown {
+            return;
+        }
+        if !shown {
+            self.control.stop();
+        } else if let (Some(client), Some(channel)) =
+            (self.client.borrow().clone(), self.playing_reference())
+        {
+            self.start_channel(client, channel);
+        }
+    }
+
+    /// Follows pictures that the decoder shows by itself. The interface then
+    /// has a hole for them, and only draws when something changes.
+    fn follow_video(&self) {
+        let Some(viewer) = self.control.viewer() else {
+            return;
+        };
+        match viewer.output() {
+            Output::Nothing => {}
+            Output::Viewer => {
+                if self.window.get_video_behind() {
+                    self.window.set_video_behind(false);
+                    self.window.window().request_redraw();
+                }
+            }
+            Output::Screen(aspect) => {
+                self.window.set_video_behind(true);
+                self.set_aspect(aspect);
+                if let Some(content) = viewer.subtitle() {
+                    self.show_subtitle(content.as_deref());
+                }
+            }
+        }
+    }
+
+    fn set_aspect(&self, aspect: Option<f32>) {
+        let aspect = aspect.unwrap_or(16.0 / 9.0);
+        self.window.set_aspect(aspect.clamp(1.0, 3.0));
     }
 
     fn zap(&self, step: isize) {
@@ -1463,13 +1536,12 @@ fn attach_video(app: &Rc<App>) -> Result<(), slint::SetRenderingNotifierError> {
                         if let Some(image) = surface.draw(&picture) {
                             app.window.set_video(image);
                         }
-                        let aspect = picture.frame.aspect.unwrap_or(16.0 / 9.0);
-                        app.window.set_aspect(aspect.clamp(1.0, 3.0));
+                        app.set_aspect(picture.frame.aspect);
                     }
                 }
                 (slint::RenderingState::AfterRendering, _) => {
                     // Keeps drawing in step with the display while watching.
-                    if app.control.viewer().is_some() {
+                    if app.control.viewer().is_some() && !app.window.get_video_behind() {
                         app.window.window().request_redraw();
                     }
                 }
@@ -1625,6 +1697,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         programmes: RefCell::new((Programmes::default(), Instant::now())),
         grid: Cell::new(None),
         playing: Cell::new(None),
+        hidden: Cell::new(false),
         results: RefCell::default(),
         menu: RefCell::new(Menu::Sound(Vec::new())),
         banner_until: Cell::new(None),
@@ -1744,6 +1817,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let with = with.clone();
         move || with(&|app| app.open_subtitles())
     });
+    w.on_video_moved(|left, top, width, height| {
+        MOVER.with_borrow(|mover| {
+            if let Some(mover) = mover {
+                mover([left, top, width, height]);
+            }
+        });
+    });
     w.on_shorten(|text| {
         let mut letters = text.chars();
         letters.next_back();
@@ -1787,6 +1867,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let with = with.clone();
         move || with(&|app| app.update())
     });
+    let follower = Timer::default();
+    if cfg!(target_os = "android") {
+        follower.start(TimerMode::Repeated, Duration::from_millis(40), {
+            let with = with.clone();
+            move || with(&|app| app.follow_video())
+        });
+    }
     let refresher = Timer::default();
     refresher.start(TimerMode::Repeated, GUIDE_REFRESH, move || {
         with(&|app| app.refresh_events());

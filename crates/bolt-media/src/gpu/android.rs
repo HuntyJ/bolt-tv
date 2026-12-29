@@ -1,26 +1,77 @@
-//! Video decoding through Android's MediaCodec.
+//! Video decoding through Android's MediaCodec. Where the interface has given
+//! it a screen, it shows the pictures itself: many televisions and sticks are
+//! too slow to have every picture copied.
 
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
+    OutputBuffer,
 };
 use ndk::media::media_format::MediaFormat;
+use ndk::native_window::NativeWindow;
 
-use super::{Card, GivenUp, Picture, Trouble};
+use super::{Card, GivenUp, Kept, Picture, Show, Trouble};
 use crate::ts::Codec;
 use crate::video::Samples;
 
-pub(super) fn open(codec: Codec, size: (u32, u32)) -> Option<Box<dyn Card>> {
+/// Where decoders can show pictures by themselves.
+#[derive(Clone)]
+pub enum Screen {
+    None,
+    /// There will be one shortly.
+    Coming,
+    Here(NativeWindow),
+}
+
+static SCREEN: Mutex<Screen> = Mutex::new(Screen::None);
+static SCREEN_CHANGED: Condvar = Condvar::new();
+
+/// Applies to channels opened from now on.
+pub fn set_screen(screen: Screen) {
+    *SCREEN.lock().unwrap_or_else(PoisonError::into_inner) = screen;
+    SCREEN_CHANGED.notify_all();
+}
+
+fn screen() -> Option<NativeWindow> {
+    const PATIENCE: Duration = Duration::from_secs(2);
+    let guard = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let coming = |screen: &mut Screen| matches!(screen, Screen::Coming);
+    let (guard, _) = SCREEN_CHANGED
+        .wait_timeout_while(guard, PATIENCE, coming)
+        .unwrap_or_else(PoisonError::into_inner);
+    match &*guard {
+        Screen::Here(window) => Some(window.clone()),
+        Screen::None | Screen::Coming => None,
+    }
+}
+
+pub(super) fn open(codec: Codec, size: (u32, u32), whole: bool) -> Option<Box<dyn Card>> {
     let kind = match codec {
         Codec::H264 => "video/avc",
         Codec::Hevc => "video/hevc",
         Codec::Mpeg2Video => "video/mpeg2",
         _ => return None,
     };
-    let device = Device::open(kind, size)?;
+    let screen = if whole { screen() } else { None };
+    if let Some(screen) = screen
+        && let Some(device) = Device::open(kind, size, Some(&screen))
+    {
+        return Some(Box::new(Direct {
+            kind,
+            size,
+            screen,
+            device: Arc::new(device),
+            waiting: VecDeque::new(),
+            trouble: Trouble::default(),
+            times: Times::default(),
+            errors: 0,
+        }));
+    }
+    let device = Device::open(kind, size, None)?;
     Some(Box::new(Decoder {
         kind,
         size,
@@ -34,14 +85,20 @@ pub(super) fn open(codec: Codec, size: (u32, u32)) -> Option<Box<dyn Card>> {
 
 struct Device(MediaCodec);
 
-// SAFETY: Android allows using a MediaCodec from any thread.
+// SAFETY: Android allows using a MediaCodec from any thread, and from several at
+// once.
 unsafe impl Send for Device {}
+unsafe impl Sync for Device {}
 
 impl Device {
     /// Any arrangement of 4:2:0 samples. The decoder then says which it chose.
     const FLEXIBLE: i32 = 0x7f42_0888;
 
-    fn open(kind: &str, (width, height): (u32, u32)) -> Option<Self> {
+    fn open(
+        kind: &str,
+        (width, height): (u32, u32),
+        screen: Option<&NativeWindow>,
+    ) -> Option<Self> {
         if width == 0 || height == 0 {
             return None;
         }
@@ -50,12 +107,14 @@ impl Device {
         format.set_str("mime", kind);
         format.set_i32("width", width.cast_signed());
         format.set_i32("height", height.cast_signed());
-        format.set_i32("color-format", Self::FLEXIBLE);
+        if screen.is_none() {
+            format.set_i32("color-format", Self::FLEXIBLE);
+        }
         // Room for the largest key pictures.
         let room = (width * height / 4 * 3).max(1 << 20);
         format.set_i32("max-input-size", room.cast_signed());
         let started = codec
-            .configure(&format, None, MediaCodecDirection::Decoder)
+            .configure(&format, screen, MediaCodecDirection::Decoder)
             .and_then(|()| codec.start());
         match started {
             Ok(()) => Some(Self(codec)),
@@ -65,8 +124,208 @@ impl Device {
             }
         }
     }
+
+    /// Hands over data, or announces the end if there is none. Returns `false`
+    /// if the decoder takes nothing at the moment.
+    fn put(&self, data: Option<(&[u8], u64)>, wait: Duration) -> Result<bool, String> {
+        let mut buffer = match self.0.dequeue_input_buffer(wait) {
+            Ok(DequeuedInputBufferResult::Buffer(buffer)) => buffer,
+            Ok(DequeuedInputBufferResult::TryAgainLater) => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
+        let end = if data.is_none() { Self::END } else { 0 };
+        let (data, time) = data.unwrap_or_default();
+        let room = buffer.buffer_mut();
+        // A picture that does not fit is left out.
+        let length = if data.len() <= room.len() {
+            data.len()
+        } else {
+            0
+        };
+        for (to, from) in room.iter_mut().zip(&data[..length]) {
+            *to = MaybeUninit::new(*from);
+        }
+        self.0
+            .queue_input_buffer(buffer, 0, length, time, end)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    const END: u32 = 4;
 }
 
+/// Decodes straight to the screen.
+struct Direct {
+    kind: &'static str,
+    size: (u32, u32),
+    screen: NativeWindow,
+    device: Arc<Device>,
+    /// Data with its time. The decoder takes more only while it has room for
+    /// more pictures, and those are only freed when they are due.
+    waiting: VecDeque<(Vec<u8>, u64)>,
+    trouble: Trouble,
+    times: Times,
+    errors: u64,
+}
+
+impl Direct {
+    fn feed(&mut self) -> Result<(), String> {
+        while let Some((data, time)) = self.waiting.front() {
+            if !self.device.put(Some((data, *time)), Duration::ZERO)? {
+                break;
+            }
+            self.waiting.pop_front();
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, out: &mut Vec<Picture>) -> Result<(), String> {
+        loop {
+            match self.device.0.dequeue_output_buffer(Duration::ZERO) {
+                Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
+                    let time = buffer.info().presentation_time_us();
+                    // SAFETY: only the lifetime changes. The buffer borrows the
+                    // decoder, which `KeptBuffer` keeps in place for longer.
+                    let buffer = unsafe {
+                        std::mem::transmute::<OutputBuffer<'_>, OutputBuffer<'static>>(buffer)
+                    };
+                    out.push(Picture {
+                        width: self.size.0,
+                        height: self.size.1,
+                        planes: [const { Samples::Bytes(Vec::new()) }; 3],
+                        bit_depth: 8,
+                        pts: self.times.back(time),
+                        kept: Some(Kept(Arc::new(KeptBuffer {
+                            buffer: Mutex::new(Some(buffer)),
+                            device: self.device.clone(),
+                        }))),
+                    });
+                    self.trouble.showed();
+                }
+                Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => return Ok(()),
+                Ok(_) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    /// The screen only takes another decoder once this one has let go of it.
+    fn stop(&mut self) {
+        self.waiting.clear();
+        if let Err(e) = self.device.0.stop() {
+            eprintln!("could not stop the {} decoder: {e}", self.kind);
+        }
+    }
+
+    fn give_up(&mut self, reason: &str) -> GivenUp {
+        self.errors += 1;
+        eprintln!("giving up on the {} decoder: {reason}", self.kind);
+        GivenUp
+    }
+}
+
+impl Card for Direct {
+    fn decode(
+        &mut self,
+        data: &[u8],
+        pts: Option<i64>,
+        size: (u32, u32),
+        out: &mut Vec<Picture>,
+    ) -> Result<(), GivenUp> {
+        if size != self.size {
+            self.stop();
+            let device = Device::open(self.kind, size, Some(&self.screen)).ok_or(GivenUp)?;
+            (self.device, self.size) = (Arc::new(device), size);
+        }
+        // While pictures wait to be shown, there may be no room for others.
+        if Arc::strong_count(&self.device) == 1 {
+            self.trouble.unit()?;
+        }
+        let time = self.times.stamp(pts);
+        self.waiting.push_back((data.to_vec(), time));
+        self.collect(out)
+    }
+
+    fn collect(&mut self, out: &mut Vec<Picture>) -> Result<(), GivenUp> {
+        self.feed()
+            .and_then(|()| self.take(out))
+            .map_err(|e| self.give_up(&e))
+    }
+
+    fn finish(&mut self, _out: &mut Vec<Picture>) {
+        // Pictures cannot outlast the decoder.
+        self.stop();
+    }
+
+    fn errors(&self) -> u64 {
+        self.errors
+    }
+}
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct KeptBuffer {
+    buffer: Mutex<Option<OutputBuffer<'static>>>,
+    /// What `buffer` borrows from.
+    device: Arc<Device>,
+}
+
+// SAFETY: as for `Device`. The buffer is only a number and a reference to it.
+unsafe impl Send for KeptBuffer {}
+unsafe impl Sync for KeptBuffer {}
+
+impl KeptBuffer {
+    fn take(&self) -> Option<OutputBuffer<'static>> {
+        self.buffer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl Show for KeptBuffer {
+    fn show(&self, at: Instant) {
+        if let Some(buffer) = self.take() {
+            // Fails only if the decoder has stopped, which takes the picture
+            // with it.
+            let _ = self
+                .device
+                .0
+                .release_output_buffer_at_time(buffer, nanoseconds(at));
+        }
+    }
+}
+
+impl Drop for KeptBuffer {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.take() {
+            // As in `show`.
+            let _ = self.device.0.release_output_buffer(buffer, false);
+        }
+    }
+}
+
+/// A moment on the clock that Android times the screen with.
+fn nanoseconds(at: Instant) -> i64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is valid for writing. This clock always exists.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time) };
+    let now = Instant::now();
+    let nanoseconds = |d: Duration| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
+    #[allow(clippy::useless_conversion, reason = "smaller on some processors")]
+    let clock = i64::from(time.tv_sec) * 1_000_000_000 + i64::from(time.tv_nsec);
+    clock + nanoseconds(at.saturating_duration_since(now))
+        - nanoseconds(now.saturating_duration_since(at))
+}
+
+/// Decodes to ordinary memory.
 struct Decoder {
     kind: &'static str,
     size: (u32, u32),
@@ -84,40 +343,22 @@ impl Decoder {
     /// How long to wait for the last pictures of a stream.
     const LAST: Duration = Duration::from_millis(500);
     const STEP: Duration = Duration::from_millis(5);
-    const END: u32 = 4;
 
     /// Hands over data, or announces the end if there is none.
     fn put(&mut self, data: Option<(&[u8], u64)>, out: &mut Vec<Picture>) -> Result<(), GivenUp> {
         let started = Instant::now();
-        loop {
-            let mut buffer = match self.device.0.dequeue_input_buffer(Self::STEP) {
-                Ok(DequeuedInputBufferResult::Buffer(buffer)) => buffer,
-                Ok(DequeuedInputBufferResult::TryAgainLater) => {
-                    // It may be waiting for its pictures to be collected.
-                    self.take_all(out)?;
-                    if started.elapsed() > Self::PATIENCE {
-                        return Err(self.give_up("it accepts no more data"));
-                    }
-                    continue;
-                }
-                Err(e) => return Err(self.give_up(e)),
-            };
-            let end = if data.is_none() { Self::END } else { 0 };
-            let (data, time) = data.unwrap_or_default();
-            let room = buffer.buffer_mut();
-            let length = if data.len() <= room.len() {
-                for (to, from) in room.iter_mut().zip(data) {
-                    *to = MaybeUninit::new(*from);
-                }
-                data.len()
-            } else {
-                self.errors += 1;
-                0
-            };
-            let device = &self.device.0;
-            let queued = device.queue_input_buffer(buffer, 0, length, time, end);
-            return queued.map_err(|e| self.give_up(e));
+        while !self
+            .device
+            .put(data, Self::STEP)
+            .map_err(|e| self.give_up(e))?
+        {
+            // It may be waiting for its pictures to be collected.
+            self.take_all(out)?;
+            if started.elapsed() > Self::PATIENCE {
+                return Err(self.give_up("it accepts no more data"));
+            }
         }
+        Ok(())
     }
 
     fn take_all(&mut self, out: &mut Vec<Picture>) -> Result<(), GivenUp> {
@@ -156,6 +397,7 @@ impl Decoder {
                         planes,
                         bit_depth,
                         pts: self.times.back(info.presentation_time_us()),
+                        kept: None,
                     });
                     self.trouble.showed();
                 }
@@ -165,7 +407,7 @@ impl Decoder {
         let released = self.device.0.release_output_buffer(buffer, false);
         copied.map_err(|e| self.give_up(e))?;
         released.map_err(|e| self.give_up(e))?;
-        Ok(if info.flags() & Self::END != 0 {
+        Ok(if info.flags() & Device::END != 0 {
             Taken::End
         } else {
             Taken::Something
@@ -189,7 +431,7 @@ impl Card for Decoder {
     ) -> Result<(), GivenUp> {
         if size != self.size {
             self.finish(out);
-            self.device = Device::open(self.kind, size).ok_or(GivenUp)?;
+            self.device = Device::open(self.kind, size, None).ok_or(GivenUp)?;
             (self.size, self.layout) = (size, None);
         }
         self.trouble.unit()?;

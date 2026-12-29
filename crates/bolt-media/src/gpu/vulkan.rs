@@ -52,7 +52,7 @@ fn forget_card() {
 }
 
 /// Only H.265 is worth it: any computer decodes the others with ease.
-pub(super) fn open(codec: ts::Codec, _size: (u32, u32)) -> Option<Box<dyn Card>> {
+pub(super) fn open(codec: ts::Codec, _size: (u32, u32), _whole: bool) -> Option<Box<dyn Card>> {
     if codec != ts::Codec::Hevc {
         return None;
     }
@@ -123,6 +123,7 @@ impl Hevc {
             pts: Some(frame.pts())
                 .filter(|pts| *pts != Self::NONE)
                 .map(u64::cast_signed),
+            kept: None,
         })
     }
 
