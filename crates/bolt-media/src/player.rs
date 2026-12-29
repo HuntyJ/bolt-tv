@@ -93,6 +93,8 @@ pub enum Output {
 
 struct Shared {
     stop: AtomicBool,
+    /// The stream has ended, so nobody waits for its last pictures.
+    ended: AtomicBool,
     interrupt: Mutex<Option<StopFn>>,
     status: Mutex<Status>,
     tracks: Mutex<Vec<Track>>,
@@ -153,6 +155,7 @@ impl Player {
     ) -> Self {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             interrupt: Mutex::new(None),
             status: Mutex::new(Status::Connecting),
             tracks: Mutex::default(),
@@ -662,23 +665,28 @@ fn play_stream(
         frames.ready.clear();
         frames.epoch = None;
         shared.waiting.store(0, Ordering::SeqCst);
+        shared.ended.store(false, Ordering::SeqCst);
         lock(&shared.subtitles).follow(0);
     }
     std::thread::scope(|scope| {
         scope.spawn(|| video_loop(receive, shared, audio));
         let mut session = Session::new(shared, audio, send);
         let mut buf = vec![0; 64 * 1024];
-        loop {
+        let reason = loop {
             match stream.read(&mut buf) {
-                Ok(0) => return "The receiver ended the stream".to_owned(),
+                Ok(0) => break "The receiver ended the stream".to_owned(),
                 Ok(n) => session.push(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return format!("The stream was interrupted: {e}"),
+                Err(e) => break format!("The stream was interrupted: {e}"),
             }
             if shared.stop.load(Ordering::SeqCst) {
-                return String::new();
+                break String::new();
             }
-        }
+        };
+        // The sound runs dry first, and then pictures would never be due. The
+        // video thread must not wait for that.
+        shared.ended.store(true, Ordering::SeqCst);
+        reason
         // Dropping the session closes the channel, which ends the video thread.
     })
 }
@@ -888,12 +896,13 @@ fn video_loop(units: Receiver<Unit>, shared: &Shared, audio: Option<&AudioQueue>
 }
 
 /// Passes frames on as soon as there is room. Returns `false` if the player
-/// stops.
+/// stops or the stream has ended.
 fn hand_over(out: &mut Vec<Frame>, shared: &Shared, audio: Option<&AudioQueue>) -> bool {
+    let over = || shared.stop.load(Ordering::SeqCst) || shared.ended.load(Ordering::SeqCst);
     for frame in out.drain(..) {
         let mut frames = lock(&shared.frames);
         while frames.ready.len() >= READY_FRAMES {
-            if shared.stop.load(Ordering::SeqCst) {
+            if over() {
                 return false;
             }
             if let Some(clock) = audio.and_then(|a| a.clock(Instant::now()))
@@ -906,7 +915,7 @@ fn hand_over(out: &mut Vec<Frame>, shared: &Shared, audio: Option<&AudioQueue>) 
                 .wait_timeout(frames, Duration::from_millis(50))
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        if shared.stop.load(Ordering::SeqCst) {
+        if over() {
             return false;
         }
         frames.ready.push_back(Arc::new(frame));
@@ -943,6 +952,7 @@ mod tests {
         Viewer {
             shared: Arc::new(Shared {
                 stop: AtomicBool::new(false),
+                ended: AtomicBool::new(false),
                 interrupt: Mutex::new(None),
                 status: Mutex::new(Status::Connecting),
                 tracks: Mutex::default(),
@@ -962,6 +972,16 @@ mod tests {
             }),
             audio,
         }
+    }
+
+    #[test]
+    fn does_not_wait_for_room_once_the_stream_has_ended() {
+        // The sound has run dry, so none of these pictures is ever due.
+        let full = (0..READY_FRAMES as i64).map(|n| frame(n * 3600, false));
+        let v = viewer(Some(Arc::new(queue())), full.collect());
+        v.shared.ended.store(true, Ordering::SeqCst);
+        let mut out = vec![Arc::into_inner(frame(SECOND, false)).unwrap()];
+        assert!(!hand_over(&mut out, &v.shared, v.audio.as_deref()));
     }
 
     fn shown(v: &Viewer, now: Instant) -> Option<(i64, bool)> {

@@ -1,6 +1,7 @@
 //! Changes channel away from the interface thread, because closing a stream
 //! and freeing the tuner takes time.
 
+use std::cell::Cell;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -118,8 +119,12 @@ fn run(
             subtitle,
         } = request;
         let free_tuner = free_tuner.clone();
+        let again = Cell::new(false);
         let started = Player::start(
             Box::new(move |connected| {
+                client
+                    .check_ready(again.replace(true))
+                    .map_err(|e| e.to_string())?;
                 let connected = |stopper: Stopper| {
                     connected(Box::new(move || stopper.stop()));
                 };

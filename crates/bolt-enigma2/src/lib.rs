@@ -4,7 +4,8 @@ mod discover;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -21,6 +22,10 @@ pub const STREAM_PORT: u16 = 8001;
 /// How long a tuner takes to become free after a stream or the TV lets go.
 const RELEASE_DELAY: Duration = Duration::from_millis(700);
 const RELEASE_ATTEMPTS: u32 = 5;
+/// How long a receiver may take to say that it is there.
+const PRESENCE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long to leave a receiver alone that has just started.
+const SETTLE_TIME: Duration = Duration::from_secs(15);
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +53,8 @@ pub enum Error {
     Recording,
     #[error("the receiver's tuner is in use by another device")]
     BusyElsewhere,
+    #[error("the receiver has just started. The channel will follow in a moment")]
+    Starting,
 }
 
 impl From<ureq::Error> for Error {
@@ -194,6 +201,17 @@ pub struct Client {
     /// Value of the header that logs in, if there is a password.
     login: Option<String>,
     agent: ureq::Agent,
+    /// The same for all clones.
+    presence: Arc<Mutex<Presence>>,
+}
+
+/// What is known about the receiver being there.
+#[derive(Clone, Copy)]
+enum Presence {
+    Here,
+    Away,
+    /// It was away until this moment.
+    Back(Instant),
 }
 
 impl Client {
@@ -215,6 +233,7 @@ impl Client {
             stream_port: STREAM_PORT,
             login: None,
             agent: agent(REQUEST_TIMEOUT),
+            presence: Arc::new(Mutex::new(Presence::Here)),
         }
     }
 
@@ -361,6 +380,37 @@ impl Client {
         let mut events = response.events;
         events.retain(|e| e.start > 0 && !e.title.is_empty());
         Ok(events)
+    }
+
+    /// Whether a stream may be asked for. A receiver that is starting accepts
+    /// connections for streams long before it can serve them. Together with a
+    /// request for standby, those can crash it, and then every time it starts.
+    ///
+    /// `suspicious` says that a stream has just failed or ended by itself.
+    pub fn check_ready(&self, suspicious: bool) -> Result<()> {
+        self.check_settled(suspicious, SETTLE_TIME)
+    }
+
+    fn check_settled(&self, suspicious: bool, settle: Duration) -> Result<()> {
+        let known = || self.presence.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = *known();
+        if suspicious || matches!(before, Presence::Away) {
+            let client = self.clone().with_limit(PRESENCE_TIMEOUT);
+            match client.get::<serde::de::IgnoredAny>("statusinfo", &[]) {
+                Err(e @ Error::Http(_)) => {
+                    *known() = Presence::Away;
+                    return Err(e);
+                }
+                // Any answer shows that it is there.
+                _ if matches!(before, Presence::Away) => *known() = Presence::Back(Instant::now()),
+                _ => {}
+            }
+        }
+        let now = *known();
+        match now {
+            Presence::Back(since) if since.elapsed() < settle => Err(Error::Starting),
+            _ => Ok(()),
+        }
     }
 
     /// Like [`Self::open_stream`], but if the receiver's own picture is using the
@@ -760,6 +810,42 @@ mod tests {
             client(port).open_stream_freeing_tuner("1:0:", |_| ()),
             Err(Error::BusyElsewhere)
         ));
+    }
+
+    #[test]
+    fn leaves_a_receiver_alone_that_has_just_started() {
+        let (port, server) = serve_all(vec![status(true, false)]);
+        let client = client(port);
+        let settle = Duration::from_millis(200);
+        // Nothing is asked without a reason.
+        assert!(client.check_settled(false, settle).is_ok());
+        assert!(client.check_settled(true, settle).is_ok());
+        server.join().unwrap();
+        // Now nobody listens there any more.
+        assert!(matches!(
+            client.check_settled(true, settle),
+            Err(Error::Http(_))
+        ));
+        let server = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let answering = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            socket.write_all(&status(false, false)).unwrap();
+        });
+        // Another channel does not get around it.
+        let other = client.clone();
+        assert!(matches!(
+            other.check_settled(false, settle),
+            Err(Error::Starting)
+        ));
+        answering.join().unwrap();
+        assert!(matches!(
+            client.check_settled(false, settle),
+            Err(Error::Starting)
+        ));
+        std::thread::sleep(settle);
+        assert!(client.check_settled(false, settle).is_ok());
     }
 
     #[test]
