@@ -66,7 +66,7 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -p bolt-app
 
 ### Android
 
-The Android version is unfinished and not part of the releases yet. It is made for televisions and streaming sticks with Android 8 or later, and has been tried on an NVIDIA Shield TV and a Fire TV Stick (3rd generation). On the Fire TV Stick the picture is still choppy.
+The Android version is unfinished and not part of the releases yet. It is made for televisions and streaming sticks with Android 8 or later, and has been tried on an NVIDIA Shield TV and a Fire TV Stick (3rd generation). On the Fire TV Stick it takes about seven seconds to start.
 
 Building it needs an Android SDK with a platform, build tools and an NDK, and a JDK:
 
@@ -77,7 +77,7 @@ crates/bolt-android/android.sh bolt-tv.apk armv7-linux-androideabi aarch64-linux
 adb install bolt-tv.apk
 ```
 
-On a remote control, the middle button opens the options while you watch, Left opens the channel list, and Up and Down change the channel. Addresses and passwords cannot be entered with a remote control yet, so the receiver has to be one that the search finds.
+On a remote control, the middle button opens the options while you watch, Left opens the channel list, and Up and Down change the channel. Where you have to type, for example an address, letters appear on the screen to pick from. A password is kept encrypted with a key from the Android Keystore.
 
 ## Using it
 

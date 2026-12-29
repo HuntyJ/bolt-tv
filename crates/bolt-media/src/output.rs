@@ -1,11 +1,13 @@
 //! Sound output, which also provides the clock that video follows.
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
+use cpal::{BufferSize, ErrorKind, SampleFormat, StreamConfig};
 
 use crate::audio::Pcm;
 
@@ -18,6 +20,8 @@ const MAX_QUEUED: i64 = TICKS * 10;
 /// Timestamps are rounded; smaller differences than this are not gaps.
 const TOLERANCE: i64 = TICKS / 100;
 const MAX_GAP: i64 = TICKS;
+/// How long to wait before trying a sound device again.
+const RETRY: Duration = Duration::from_secs(1);
 
 /// Queue between the decoder and the sound card.
 pub struct AudioQueue {
@@ -32,6 +36,8 @@ struct State {
     /// Fraction of a tick left over from advancing `head`.
     remainder: i64,
     playing: bool,
+    /// There is no sound device at present.
+    lost: bool,
     buffer: i64,
     /// Timestamp being heard at an instant, updated by each callback.
     heard: Option<(i64, Instant)>,
@@ -110,6 +116,7 @@ impl AudioQueue {
                 head: None,
                 remainder: 0,
                 playing: false,
+                lost: false,
                 buffer: BUFFER,
                 heard: None,
                 volume: 1.0,
@@ -126,6 +133,9 @@ impl AudioQueue {
     pub fn push(&self, pcm: &Pcm) {
         let mut guard = self.lock();
         let s = &mut *guard;
+        if s.lost {
+            return;
+        }
         if let (Some(head), Some(pts)) = (s.head, pcm.pts) {
             let gap = pts - (head + s.queued());
             if gap.abs() > MAX_GAP {
@@ -159,6 +169,27 @@ impl AudioQueue {
         let mut s = self.lock();
         s.reset();
         s.buffer = BUFFER;
+    }
+
+    /// Drops everything until there is a sound device again.
+    fn lose_device(&self) {
+        let mut s = self.lock();
+        s.reset();
+        s.lost = true;
+    }
+
+    /// Starts again on a device with this sample rate.
+    fn use_device(&self, rate: u32) {
+        let mut s = self.lock();
+        s.reset();
+        s.rate = rate;
+        s.resample = Resampler::default();
+        s.lost = false;
+    }
+
+    /// Whether there is no sound device, so that the picture has to keep time.
+    pub fn is_lost(&self) -> bool {
+        self.lock().lost
     }
 
     /// Pauses sound until `extra` more is buffered, because the picture is
@@ -238,52 +269,151 @@ pub enum OutputError {
     Format(SampleFormat),
 }
 
-/// An open sound device. Sound stops when this is dropped.
+/// Plays the sound of a queue until this is dropped. When the sound device goes
+/// away, for example with its cable, the next one takes over.
 pub struct AudioOutput {
     queue: Arc<AudioQueue>,
-    _stream: cpal::Stream,
+    events: Sender<Event>,
+    keeper: Option<JoinHandle<()>>,
+}
+
+enum Event {
+    /// The device with this number does not work any more.
+    Lost(u32),
+    /// Whether sound is needed at the moment.
+    Needed(bool),
+    Stop,
 }
 
 impl AudioOutput {
     pub fn open() -> Result<Self, OutputError> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or(OutputError::NoDevice)?;
-        // Broadcast sound is 48 kHz; asking for that avoids resampling.
-        let preferred = device.supported_output_configs().ok().and_then(|configs| {
-            configs
-                .filter(|c| c.channels() == 2 && c.sample_format() == SampleFormat::F32)
-                .find_map(|c| c.try_with_sample_rate(48_000))
-        });
-        let supported = match preferred {
-            Some(config) => config,
-            None => device.default_output_config()?,
+        let queue = Arc::new(AudioQueue::new(48_000));
+        let (events, received) = mpsc::channel();
+        let (opened, result) = mpsc::channel();
+        let keeper = {
+            let (queue, events) = (queue.clone(), events.clone());
+            std::thread::Builder::new()
+                .name("sound".into())
+                .spawn(move || match open_stream(&queue, &events, 0) {
+                    Ok(stream) => {
+                        // Nobody waits only if this is being dropped already.
+                        let _ = opened.send(Ok(()));
+                        keep_open(&queue, stream, &events, &received);
+                    }
+                    Err(e) => drop(opened.send(Err(e))),
+                })
+                .ok()
         };
-        let config: StreamConfig = supported.config();
-        let queue = Arc::new(AudioQueue::new(config.sample_rate));
-        let stream = match supported.sample_format() {
-            SampleFormat::F32 => stream::<f32>(&device, config, queue.clone()),
-            SampleFormat::I16 => stream::<i16>(&device, config, queue.clone()),
-            SampleFormat::I32 => stream::<i32>(&device, config, queue.clone()),
-            SampleFormat::U16 => stream::<u16>(&device, config, queue.clone()),
-            format => return Err(OutputError::Format(format)),
-        }?;
-        stream.play()?;
+        result.recv().unwrap_or(Err(OutputError::NoDevice))?;
         Ok(Self {
             queue,
-            _stream: stream,
+            events,
+            keeper,
         })
     }
 
     pub fn queue(&self) -> Arc<AudioQueue> {
         self.queue.clone()
     }
+
+    /// Lets go of the sound device while nothing needs it. Left open it would
+    /// go on playing silence.
+    pub fn set_needed(&self, needed: bool) {
+        // Fails only if the thread has ended.
+        let _ = self.events.send(Event::Needed(needed));
+    }
+}
+
+impl Drop for AudioOutput {
+    fn drop(&mut self) {
+        // Fails only if the thread has ended.
+        let _ = self.events.send(Event::Stop);
+        if let Some(keeper) = self.keeper.take() {
+            let _ = keeper.join();
+        }
+    }
+}
+
+/// Replaces the stream whenever its device is lost.
+fn keep_open(
+    queue: &Arc<AudioQueue>,
+    stream: cpal::Stream,
+    events: &Sender<Event>,
+    received: &Receiver<Event>,
+) {
+    let mut number = 0;
+    let mut stream = Some(stream);
+    let mut needed = true;
+    loop {
+        let event = if stream.is_some() || !needed {
+            received.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            received.recv_timeout(RETRY)
+        };
+        match event {
+            Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            // From a stream that has been replaced already.
+            Ok(Event::Lost(lost)) if lost != number => continue,
+            Ok(Event::Needed(now)) if now == needed => continue,
+            Ok(Event::Needed(now)) => needed = now,
+            Ok(Event::Lost(_)) | Err(RecvTimeoutError::Timeout) => {}
+        }
+        queue.lose_device();
+        // The old one may have to be gone for the device to be free.
+        drop(stream.take());
+        number += 1;
+        if needed {
+            stream = open_stream(queue, events, number).ok();
+        }
+    }
+}
+
+fn open_stream(
+    queue: &Arc<AudioQueue>,
+    events: &Sender<Event>,
+    number: u32,
+) -> Result<cpal::Stream, OutputError> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or(OutputError::NoDevice)?;
+    // Broadcast sound is 48 kHz; asking for that avoids resampling.
+    let preferred = device.supported_output_configs().ok().and_then(|configs| {
+        configs
+            .filter(|c| c.channels() == 2 && c.sample_format() == SampleFormat::F32)
+            .find_map(|c| c.try_with_sample_rate(48_000))
+    });
+    let supported = match preferred {
+        Some(config) => config,
+        None => device.default_output_config()?,
+    };
+    let mut config: StreamConfig = supported.config();
+    if cfg!(target_os = "android") {
+        // A twentieth of a second at a time. Android's own choice is too short
+        // for the processors of some televisions, and the sound drops out.
+        config.buffer_size = BufferSize::Fixed(config.sample_rate / 20);
+    }
+    let lost = {
+        let events = events.clone();
+        // Fails only while the sound is being stopped.
+        move || drop(events.send(Event::Lost(number)))
+    };
+    let stream = match supported.sample_format() {
+        SampleFormat::F32 => stream::<f32>(&device, config, queue.clone(), lost),
+        SampleFormat::I16 => stream::<i16>(&device, config, queue.clone(), lost),
+        SampleFormat::I32 => stream::<i32>(&device, config, queue.clone(), lost),
+        SampleFormat::U16 => stream::<u16>(&device, config, queue.clone(), lost),
+        format => return Err(OutputError::Format(format)),
+    }?;
+    stream.play()?;
+    queue.use_device(config.sample_rate);
+    Ok(stream)
 }
 
 fn stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     device: &cpal::Device,
     config: StreamConfig,
     queue: Arc<AudioQueue>,
+    lost: impl Fn() + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error> {
     let channels = usize::from(config.channels);
     device.build_output_stream(
@@ -293,7 +423,18 @@ fn stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             let latency = time.playback.duration_since(time.callback);
             queue.fill(out, channels, Instant::now(), latency);
         },
-        |error| eprintln!("sound: {error}"),
+        move |error| {
+            eprintln!("sound: {error}");
+            if matches!(
+                error.kind(),
+                ErrorKind::DeviceNotAvailable
+                    | ErrorKind::HostUnavailable
+                    | ErrorKind::StreamInvalidated
+                    | ErrorKind::BackendError
+            ) {
+                lost();
+            }
+        },
         None,
     )
 }
@@ -374,6 +515,23 @@ pub(crate) mod tests {
         q.push(&pcm(600, 90_000 * 1000));
         play(&q, 10, t);
         assert_eq!(q.clock(t), Some(90_000 * 1000));
+    }
+
+    #[test]
+    fn starts_afresh_on_another_device() {
+        let q = queue();
+        let t = Instant::now();
+        q.push(&pcm(600, 0));
+        play(&q, 10, t);
+        q.lose_device();
+        assert!(q.is_lost());
+        assert_eq!(q.clock(t), None);
+        q.push(&pcm(600, 54_000)); // cannot be heard any more
+        q.use_device(RATE);
+        assert_eq!(play(&q, 10, t), vec![0.0; 480]);
+        q.push(&pcm(600, 270_000));
+        assert_eq!(play(&q, 10, t), vec![0.5; 480]);
+        assert_eq!(q.clock(t), Some(270_000));
     }
 
     #[test]

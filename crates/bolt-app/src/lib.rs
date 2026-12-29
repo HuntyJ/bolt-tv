@@ -76,11 +76,24 @@ pub fn set_shown(shown: bool) {
 /// Entries that follow the fixed ones at the top of a menu.
 enum Menu {
     /// What else there is to do while watching.
-    Options,
+    Options(Vec<Choice>),
     /// After `Automatic`.
     Sound(Vec<Track>),
     /// After `Automatic` and `Off`.
     Subtitles(Vec<subtitle::Id>),
+}
+
+/// An entry of the options.
+#[derive(Clone, Copy)]
+enum Choice {
+    Channels,
+    Guide,
+    Search,
+    Sound,
+    Subtitles,
+    Stretch,
+    Favourite,
+    Settings,
 }
 
 /// How to reach the receiver.
@@ -326,7 +339,7 @@ impl App {
                     eprintln!("could not get the password: {e}");
                     app.open_receiver_page();
                     app.window.set_connect_error(
-                        "Your computer's password store did not give Bolt TV the password. \
+                        "This device's password store did not give Bolt TV the password. \
                          Enter it again."
                             .into(),
                     );
@@ -372,7 +385,7 @@ impl App {
                 if let Err(e) = saved {
                     eprintln!("could not save the password: {e}");
                     app.notify_for(
-                        "The password could not be saved in your computer's password store. \
+                        "The password could not be saved in this device's password store. \
                          You will need to enter it again next time."
                             .into(),
                         Duration::from_secs(8),
@@ -577,6 +590,9 @@ impl App {
     fn set_shown(&self, shown: bool) {
         if self.hidden.replace(!shown) != shown {
             return;
+        }
+        if let Some(audio) = &self.audio {
+            audio.set_needed(shown);
         }
         if !shown {
             self.control.stop();
@@ -1064,25 +1080,38 @@ impl App {
     fn open_options(&self) {
         let playing = self.playing_reference();
         let favourite = playing.is_some_and(|p| self.is_favourite(&p));
-        let rows = [
-            ("Channels", "All channels, by bouquet"),
-            ("Guide", "What is on, now and later"),
-            ("Search", "Find a channel by name"),
-            ("Sound", "Language of this channel"),
-            ("Subtitles", "Language, or off"),
-            if favourite {
-                ("Remove from favourites", "The channel you are watching")
-            } else {
-                ("Add to favourites", "The channel you are watching")
-            },
-            ("Settings", "Languages, playback and receiver"),
+        let mut entries = vec![
+            (Choice::Channels, "Channels", "All channels, by bouquet"),
+            (Choice::Guide, "Guide", "What is on, now and later"),
+            (Choice::Search, "Search", "Find a channel by name"),
+            (Choice::Sound, "Sound", "Language of this channel"),
+            (Choice::Subtitles, "Subtitles", "Language, or off"),
         ];
-        let rows = rows.map(|(name, detail)| MenuRow {
-            name: name.into(),
-            detail: detail.into(),
+        if self.window.get_narrow() {
+            entries.push(if self.window.get_stretch() {
+                (Choice::Stretch, "Original shape", "Show 4:3 as it is")
+            } else {
+                (Choice::Stretch, "Stretch", "Fill the screen with 4:3")
+            });
+        }
+        let name = if favourite {
+            "Remove from favourites"
+        } else {
+            "Add to favourites"
+        };
+        entries.push((Choice::Favourite, name, "The channel you are watching"));
+        entries.push((
+            Choice::Settings,
+            "Settings",
+            "Languages, playback and receiver",
+        ));
+        let choices = entries.iter().map(|(choice, ..)| *choice).collect();
+        let rows = entries.iter().map(|(_, name, detail)| MenuRow {
+            name: (*name).into(),
+            detail: (*detail).into(),
             playing: false,
         });
-        self.open_menu("Options", rows.into(), 0, Menu::Options);
+        self.open_menu("Options", rows.collect(), 0, Menu::Options(choices));
     }
 
     fn is_favourite(&self, reference: &str) -> bool {
@@ -1090,17 +1119,17 @@ impl App {
         config.favourites.iter().any(|f| f == reference)
     }
 
-    fn choose_option(&self, index: usize) {
+    fn choose_option(&self, choice: Choice) {
         let w = &self.window;
-        match index {
-            0 => w.set_panel(true),
-            1 => w.invoke_open_grid(),
-            2 => w.invoke_search_channels(),
-            3 => self.open_sound(),
-            4 => self.open_subtitles(),
-            5 => w.invoke_toggle_favourite(-1),
-            6 => w.set_settings_open(true),
-            _ => {}
+        match choice {
+            Choice::Channels => w.set_panel(true),
+            Choice::Guide => w.invoke_open_grid(),
+            Choice::Search => w.invoke_search_channels(),
+            Choice::Sound => self.open_sound(),
+            Choice::Subtitles => self.open_subtitles(),
+            Choice::Stretch => self.toggle_stretch(),
+            Choice::Favourite => w.invoke_toggle_favourite(-1),
+            Choice::Settings => w.set_settings_open(true),
         }
     }
 
@@ -1166,10 +1195,13 @@ impl App {
         };
         let menu = self.menu.borrow();
         match &*menu {
-            Menu::Options => {
+            Menu::Options(choices) => {
+                let choice = choices.get(index).copied();
                 // This may open another menu.
                 drop(menu);
-                self.choose_option(index);
+                if let Some(choice) = choice {
+                    self.choose_option(choice);
+                }
             }
             Menu::Sound(tracks) => {
                 self.choose_sound(index.checked_sub(1).and_then(|i| tracks.get(i)));
@@ -1545,7 +1577,11 @@ fn attach_video(app: &Rc<App>) -> Result<(), slint::SetRenderingNotifierError> {
                         app.window.window().request_redraw();
                     }
                 }
-                (slint::RenderingState::RenderingTeardown, _) => surface = None,
+                (slint::RenderingState::RenderingTeardown, _) => {
+                    surface = None;
+                    // The next graphics device cannot draw pictures of this one.
+                    app.window.set_video(slint::Image::default());
+                }
                 _ => {}
             }
         })
@@ -1657,6 +1693,35 @@ fn start_self_test(timer: &Timer, app: &Rc<App>, folder: std::path::PathBuf) {
             _ => {}
         }
     });
+}
+
+/// Whether there is nothing to show yet but the page for connecting.
+pub fn is_starting() -> bool {
+    APP.with_borrow(|app| {
+        app.as_ref().is_none_or(|app| {
+            !app.window.get_connected() && app.window.get_setup_page() == SetupPage::None
+        })
+    })
+}
+
+/// A text after a key has been pressed.
+fn typed(text: &str, key: &str) -> String {
+    let mut text = text.to_owned();
+    if key == slint::SharedString::from(Key::Backspace).as_str() {
+        text.pop();
+    } else {
+        // Keys that write nothing are in the area for private use.
+        let writes = |c: &char| !c.is_control() && !('\u{e000}'..='\u{f8ff}').contains(c);
+        text.extend(key.chars().filter(writes));
+    }
+    text
+}
+
+/// Hides a password, except for the letter typed last.
+fn masked(text: &str) -> String {
+    let count = text.chars().count();
+    let last = text.chars().last();
+    "•".repeat(count.saturating_sub(1)) + &last.map(String::from).unwrap_or_default()
 }
 
 /// Runs the application until it is closed. On Android, a platform for the
@@ -1824,11 +1889,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     });
-    w.on_shorten(|text| {
-        let mut letters = text.chars();
-        letters.next_back();
-        letters.as_str().into()
-    });
+    let remote = w.global::<Remote>();
+    remote.on_typed(|text, key| typed(&text, &key).into());
+    remote.on_masked(|text| masked(&text).into());
     w.on_open_options({
         let with = with.clone();
         move || with(&|app| app.open_options())
@@ -1900,6 +1963,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn types_letters_and_deletes_them() {
+        let key = |key: Key| slint::SharedString::from(key);
+        assert_eq!(typed("sky", "é"), "skyé");
+        assert_eq!(typed("skyé", &key(Key::Backspace)), "sky");
+        assert_eq!(typed("", &key(Key::Backspace)), "");
+        assert_eq!(typed("sky", &key(Key::PageUp)), "sky");
+        assert_eq!(typed("sky", &key(Key::Tab)), "sky");
+        assert_eq!(typed("sky", " "), "sky ");
+    }
+
+    #[test]
+    fn hides_all_but_the_last_letter() {
+        assert_eq!(masked(""), "");
+        assert_eq!(masked("a"), "a");
+        assert_eq!(masked("sécré"), "••••é");
+    }
 
     fn event(start: i64, title: &str) -> Event {
         Event {

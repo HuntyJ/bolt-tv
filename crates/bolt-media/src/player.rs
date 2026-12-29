@@ -277,7 +277,11 @@ impl Viewer {
         let sound = self.audio.as_ref().and_then(|a| a.clock(now));
         match sound {
             Some(clock) => Some(clock),
-            None if self.shared.silent.load(Ordering::Relaxed) => f.own_clock(now),
+            None if self.shared.silent.load(Ordering::Relaxed)
+                || self.audio.as_ref().is_some_and(|a| a.is_lost()) =>
+            {
+                f.own_clock(now)
+            }
             None => None,
         }
     }

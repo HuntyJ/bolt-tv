@@ -7,8 +7,8 @@ mod screen;
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use android_activity::input::{InputEvent, KeyAction, KeyMapChar, Keycode, MotionAction};
 use android_activity::{AndroidApp, AndroidAppWaker, InputStatus, MainEvent, PollEvent};
@@ -36,6 +36,7 @@ fn android_main(app: AndroidApp) {
     bolt_app::set_television(app.config().ui_mode_type() == UiModeType::Television);
     set_screen(Screen::Coming);
     let behind = Behind::new(app.clone());
+    behind.show_logo();
     let window = AndroidWindow::new(app.clone(), behind.clone());
     let scale = Rc::downgrade(&window);
     bolt_app::on_video_moved(move |area| {
@@ -60,6 +61,10 @@ fn android_main(app: AndroidApp) {
     std::process::exit(0);
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Work from other threads for the interface thread. Nothing means to quit.
 type Jobs = Arc<Mutex<Vec<Option<Box<dyn FnOnce() + Send>>>>>;
 
@@ -75,6 +80,7 @@ impl Platform for AndroidPlatform {
     }
 
     fn run_event_loop(&self) -> Result<(), PlatformError> {
+        let mut pages = 0u32;
         loop {
             let mut timeout = slint::platform::duration_until_next_timer_update();
             if self.window.redraw.get() && self.window.visible.get() {
@@ -83,8 +89,8 @@ impl Platform for AndroidPlatform {
                 let frame = Duration::from_millis(10);
                 timeout = Some(timeout.map_or(frame, |t| t.min(frame)));
             }
-            if self.window.awaits_screen() {
-                let soon = Duration::from_millis(20);
+            if self.window.logo.get().is_some() {
+                let soon = Duration::from_millis(100);
                 timeout = Some(timeout.map_or(soon, |t| t.min(soon)));
             }
             let mut result = Ok(ControlFlow::Continue(()));
@@ -106,8 +112,12 @@ impl Platform for AndroidPlatform {
                 }
             }
             if self.window.visible.get() && self.window.redraw.take() {
+                let ready = !bolt_app::is_starting();
                 self.window.renderer.render()?;
+                pages = pages.saturating_add(ready.into());
             }
+            // The first drawing after a change of page may still be empty.
+            self.window.uncover(pages >= 2);
         }
     }
 
@@ -155,8 +165,10 @@ struct AndroidWindow {
     visible: Cell<bool>,
     redraw: Cell<bool>,
     behind: Behind,
-    /// Whether decoders have been given the surface behind this one.
-    has_screen: Cell<bool>,
+    /// Counts how often the window has come and gone.
+    visits: Arc<Mutex<u32>>,
+    /// When the logo was put in front, while it is there.
+    logo: Cell<Option<Instant>>,
     /// The finger that acts as the pointer.
     finger: Cell<Option<i32>>,
     /// Text of the keys held down, for when they are released.
@@ -191,23 +203,50 @@ impl AndroidWindow {
             visible: Cell::new(false),
             redraw: Cell::new(true),
             behind,
-            has_screen: Cell::new(false),
+            visits: Arc::default(),
+            logo: Cell::new(Some(Instant::now())),
             finger: Cell::new(None),
             held: RefCell::default(),
         })
     }
 
-    /// Passes the surface for the picture on once it exists. Returns whether it
-    /// is still missing.
-    fn awaits_screen(&self) -> bool {
-        if self.visible.get()
-            && !self.has_screen.get()
-            && let Some(screen) = self.behind.window()
+    /// Passes the surface for the picture on once it exists. Not on this thread,
+    /// which may be busy for seconds with preparing to draw the interface.
+    fn pass_screen(&self) {
+        const STEP: Duration = Duration::from_millis(20);
+        let visit = {
+            let mut visits = lock(&self.visits);
+            *visits += 1;
+            *visits
+        };
+        let (behind, visits) = (self.behind.clone(), self.visits.clone());
+        std::thread::spawn(move || {
+            loop {
+                let screen = behind.window();
+                let visits = lock(&visits);
+                if *visits != visit {
+                    return; // The window has gone in the meantime.
+                }
+                if let Some(screen) = screen {
+                    set_screen(Screen::Here(screen));
+                    return;
+                }
+                drop(visits);
+                std::thread::sleep(STEP);
+            }
+        });
+    }
+
+    /// Takes the logo away once there is something behind it, or if connecting
+    /// takes long enough to say so.
+    fn uncover(&self, ready: bool) {
+        const PATIENCE: Duration = Duration::from_secs(4);
+        if let Some(since) = self.logo.get()
+            && (ready || since.elapsed() > PATIENCE)
         {
-            set_screen(Screen::Here(screen));
-            self.has_screen.set(true);
+            self.logo.set(None);
+            self.behind.hide_logo();
         }
-        self.visible.get() && !self.has_screen.get()
     }
 
     fn handle(&self, event: &MainEvent) -> Result<ControlFlow<()>, PlatformError> {
@@ -216,8 +255,11 @@ impl AndroidWindow {
             MainEvent::TerminateWindow { .. } => {
                 // The surface must be gone when this returns.
                 self.visible.set(false);
-                self.has_screen.set(false);
-                set_screen(Screen::Coming);
+                {
+                    let mut visits = lock(&self.visits);
+                    *visits += 1;
+                    set_screen(Screen::Coming);
+                }
                 bolt_app::set_shown(false);
                 self.renderer.clear_graphics_context()?;
             }
@@ -255,6 +297,7 @@ impl AndroidWindow {
             )
             .map_err(|e| PlatformError::Other(e.to_string()))?;
         self.visible.set(true);
+        self.pass_screen();
         bolt_app::set_shown(true);
         self.fit()
     }

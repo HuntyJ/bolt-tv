@@ -1,4 +1,5 @@
-//! A surface behind the interface, for decoders to show the picture on.
+//! What Android shows besides the interface: a surface behind it, for decoders
+//! to show the picture on, and the logo in front of it while the app starts.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -23,6 +24,8 @@ struct State {
     view: Option<Global<JObject<'static>>>,
     /// Where it has to go, until that is done.
     area: Option<Area>,
+    /// The `ImageView` with the logo, while it is there.
+    logo: Option<Global<JObject<'static>>>,
 }
 
 impl Behind {
@@ -74,6 +77,57 @@ impl Behind {
             Ok(())
         });
         behind
+    }
+
+    /// Covers the window with the logo. Preparing to draw the interface takes a
+    /// second or two on some televisions.
+    pub fn show_logo(&self) {
+        self.on_main_thread(|behind, env| {
+            let activity = behind.activity(env)?;
+            let density = behind.app.config().density().unwrap_or(160);
+            let view = logo(env, &activity, density as i32)?;
+            const TYPE_APPLICATION: i32 = 2;
+            const NOT_FOCUSABLE: i32 = 0x8;
+            const NOT_TOUCHABLE: i32 = 0x10;
+            const FULLSCREEN: i32 = 0x400;
+            const OPAQUE: i32 = -1;
+            let layout = env.new_object(
+                jni_str!("android/view/WindowManager$LayoutParams"),
+                jni_sig!("(III)V"),
+                &[
+                    JValue::Int(TYPE_APPLICATION),
+                    JValue::Int(NOT_FOCUSABLE | NOT_TOUCHABLE | FULLSCREEN),
+                    JValue::Int(OPAQUE),
+                ],
+            )?;
+            let windows = windows(env, &activity)?;
+            env.call_method(
+                &windows,
+                jni_str!("addView"),
+                jni_sig!("(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V"),
+                &[JValue::Object(&view), JValue::Object(&layout)],
+            )?;
+            behind.lock().logo = Some(env.new_global_ref(&view)?);
+            Ok(())
+        });
+    }
+
+    /// Uncovers the interface.
+    pub fn hide_logo(&self) {
+        self.on_main_thread(|behind, env| {
+            let Some(view) = behind.lock().logo.take() else {
+                return Ok(());
+            };
+            let activity = behind.activity(env)?;
+            let windows = windows(env, &activity)?;
+            env.call_method(
+                &windows,
+                jni_str!("removeViewImmediate"),
+                jni_sig!("(Landroid/view/View;)V"),
+                &[JValue::Object(view.as_obj())],
+            )?;
+            Ok(())
+        });
     }
 
     /// Moves the picture.
@@ -164,9 +218,85 @@ impl Behind {
         // SAFETY: Android keeps the virtual machine for the life of the process.
         let machine = unsafe { JavaVM::from_raw(self.app.vm_as_ptr().cast()) };
         if let Err(e) = machine.attach_current_thread(work) {
-            eprintln!("the surface for the picture does not work: {e}");
+            eprintln!("Android did not do what it was asked: {e}");
         }
     }
+}
+
+/// What adds windows to the activity.
+fn windows<'a>(env: &mut Env<'a>, activity: &JObject) -> jni::errors::Result<JObject<'a>> {
+    env.call_method(
+        activity,
+        jni_str!("getWindowManager"),
+        jni_sig!("()Landroid/view/WindowManager;"),
+        &[],
+    )?
+    .l()
+}
+
+/// An `ImageView` of the logo, on the colour of the page for connecting. The
+/// density is in dots per inch.
+fn logo<'a>(
+    env: &mut Env<'a>,
+    activity: &JObject,
+    density: i32,
+) -> jni::errors::Result<JObject<'a>> {
+    const BACKGROUND: i32 = 0xff0b_0e14_u32 as i32;
+    let resources = env
+        .call_method(
+            activity,
+            jni_str!("getResources"),
+            jni_sig!("()Landroid/content/res/Resources;"),
+            &[],
+        )?
+        .l()?;
+    let package = env
+        .call_method(
+            activity,
+            jni_str!("getPackageName"),
+            jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )?
+        .l()?;
+    let name = env.new_string("logo")?;
+    let kind = env.new_string("drawable")?;
+    let id = env
+        .call_method(
+            &resources,
+            jni_str!("getIdentifier"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"),
+            &[
+                JValue::Object(&name),
+                JValue::Object(&kind),
+                JValue::Object(&package),
+            ],
+        )?
+        .i()?;
+    let view = env.new_object(
+        jni_str!("android/widget/ImageView"),
+        jni_sig!("(Landroid/content/Context;)V"),
+        &[JValue::Object(activity)],
+    )?;
+    env.call_method(
+        &view,
+        jni_str!("setImageResource"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(id)],
+    )?;
+    env.call_method(
+        &view,
+        jni_str!("setBackgroundColor"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(BACKGROUND)],
+    )?;
+    let margin = JValue::Int(130 * density / 160);
+    env.call_method(
+        &view,
+        jni_str!("setPadding"),
+        jni_sig!("(IIII)V"),
+        &[margin, margin, margin, margin],
+    )?;
+    Ok(view)
 }
 
 /// Without an area, the view takes the whole window.

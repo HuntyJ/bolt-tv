@@ -1,0 +1,25 @@
+// What every part of the interface looks like.
+
+export global Theme {
+    out property <color> panel: #10141ce8;
+    out property <color> selected: #2b6cff;
+    out property <color> text: #f4f6fa;
+    out property <color> dim: #aab3c2;
+    out property <length> row: 62px;
+}
+
+export component Row inherits Rectangle {
+    in property <bool> selected;
+    callback clicked <=> touch.clicked;
+    height: Theme.row;
+    border-radius: 6px;
+    background: selected ? Theme.selected : touch.has-hover ? #ffffff14 : transparent;
+    touch := TouchArea { }
+    @children
+}
+
+export component Label inherits Text {
+    color: Theme.text;
+    overflow: elide;
+    vertical-alignment: center;
+}

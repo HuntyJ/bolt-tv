@@ -17,7 +17,7 @@ slint = { version = "1.19.1", default-features = false, features = ["compat-1-2"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 slint = { version = "1.19.1", default-features = false, features = ["backend-winit", "renderer-femtovg-wgpu"] }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+[target.'cfg(any(target_os = "android", target_os = "linux", target_os = "macos", windows))'.dependencies]
 keyring-core = "1.1.1"
 
 # Version 1 shares zbus 5 with Slint.
@@ -26,6 +26,9 @@ zbus-secret-service-keyring-store = { version = "1.0.1", default-features = fals
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "2.0.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "1.1.0"

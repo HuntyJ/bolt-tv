@@ -12,7 +12,12 @@ pub struct Account {
 
 pub type Result<T> = std::result::Result<T, String>;
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+))]
 mod store {
     use super::{Account, Result};
     use keyring_core::{CredentialStore, Entry, Error};
@@ -29,6 +34,11 @@ mod store {
     /// GNOME Keyring, KWallet, or whatever else offers the Secret Service.
     #[cfg(target_os = "linux")]
     use zbus_secret_service_keyring_store::Store;
+
+    /// The Android Keystore holds the key, and the app's own storage what it
+    /// encrypted.
+    #[cfg(target_os = "android")]
+    use android_native_keyring_store::Store;
 
     fn entry(account: &Account) -> Result<Entry> {
         let store: Arc<CredentialStore> = Store::new().map_err(|e| e.to_string())?;
@@ -54,7 +64,12 @@ mod store {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+)))]
 mod store {
     use super::{Account, Result};
 

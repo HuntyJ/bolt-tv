@@ -1,0 +1,508 @@
+// Controls for forms, and typing with a remote control.
+//
+// With a remote control, forms use controls of their own. The standard ones
+// have outlines, and preparing to draw the first outline stops the interface
+// for a second or more on televisions. Their lists and text fields are also
+// made for a mouse and a keyboard.
+
+import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView } from "std-widgets.slint";
+import { Label, Row, Theme } from "theme.slint";
+
+// Where the highlighted control is, so that forms can bring it into view.
+export global Highlight {
+    in-out property <length> top;
+    in-out property <length> bottom;
+    in-out property <int> moves;
+    public function at(top: length, height: length) {
+        self.top = top;
+        self.bottom = top + height;
+        self.moves += 1;
+    }
+}
+
+// What the remote control is choosing or typing, for the page that covers the
+// form meanwhile.
+export global Remote {
+    // Whether there is one.
+    in-out property <bool> present;
+    in-out property <string> title;
+    in-out property <bool> picking;
+    in-out property <[string]> choices;
+    in-out property <int> choice;
+    in-out property <bool> typing;
+    in-out property <string> text;
+    in-out property <bool> secret;
+    // Counts the answers. The control that asked takes the next one.
+    in-out property <int> answers;
+    in-out property <bool> agreed;
+    // The text after a key, which may write or delete a letter, or do nothing.
+    pure callback typed(string, string) -> string;
+    // Hides all but the last letter.
+    pure callback masked(string) -> string;
+
+    public function answer(agreed: bool) {
+        self.agreed = agreed;
+        self.picking = false;
+        self.typing = false;
+        self.answers += 1;
+    }
+}
+
+global Letters {
+    out property <[[string]]> search: [
+        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+        ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+        ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
+        ["z", "x", "c", "v", "b", "n", "m"],
+        ["Delete", "Space", "Clear"],
+    ];
+    out property <[[string]]> small: [
+        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+        ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+        ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
+        ["z", "x", "c", "v", "b", "n", "m", ".", ":", "-"],
+        ["ABC", "#+=", "Space", "Delete", "Done"],
+    ];
+    out property <[[string]]> capitals: [
+        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+        ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+        ["A", "S", "D", "F", "G", "H", "J", "K", "L"],
+        ["Z", "X", "C", "V", "B", "N", "M", ".", ":", "-"],
+        ["abc", "#+=", "Space", "Delete", "Done"],
+    ];
+    out property <[[string]]> signs: [
+        ["!", "\"", "#", "$", "%", "&", "'", "(", ")", "*"],
+        ["+", ",", "-", ".", "/", ":", ";", "<", "=", ">"],
+        ["?", "@", "[", "\\", "]", "^", "_", "`", "{", "|"],
+        ["}", "~", "€", "£", "§"],
+        ["ABC", "abc", "Space", "Delete", "Done"],
+    ];
+    // The keys of the last row do something instead of writing their name.
+    out property <int> last: 4;
+}
+
+component LetterKey inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked <=> touch.clicked;
+    height: 40px;
+    horizontal-stretch: 1;
+    preferred-width: 34px;
+    border-radius: 6px;
+    background: selected ? Theme.selected : #ffffff14;
+    touch := TouchArea { }
+    Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: 17px;
+    }
+}
+
+// Keys to pick with the arrows of a remote control.
+export component Keyboard inherits VerticalLayout {
+    // Whether the arrows are here, and not on something beside the keys.
+    in property <bool> active: true;
+    // Offers all signs, and a key to finish.
+    in property <bool> full;
+    callback typed(string);
+    callback erase();
+    callback clear();
+    callback done();
+
+    property <int> set;
+    property <[[string]]> keys: !full ? Letters.search : set == 0 ? Letters.small : set == 1 ? Letters.capitals : Letters.signs;
+    property <int> line: 1;
+    property <int> column;
+    width: 376px;
+    spacing: 4px;
+    alignment: start;
+
+    function press(line: int, column: int) {
+        if line < Letters.last {
+            typed(keys[line][column]);
+        } else if keys[line][column] == "Space" {
+            typed(" ");
+        } else if keys[line][column] == "Delete" {
+            erase();
+        } else if keys[line][column] == "Clear" {
+            clear();
+        } else if keys[line][column] == "Done" {
+            done();
+        } else {
+            set = keys[line][column] == "abc" ? 0 : keys[line][column] == "ABC" ? 1 : 2;
+        }
+    }
+    // How many keys further right a short row starts.
+    pure function indent(line: int) -> int {
+        floor((10 - keys[line].length) / 2)
+    }
+    // Moves to the nearest key above or below.
+    function change-line(to: int) {
+        if to == Letters.last {
+            column = floor((column + indent(line)) * keys[to].length / 10);
+        } else if line == Letters.last {
+            column = clamp(floor((column + 0.5) * 10 / keys[line].length) - indent(to), 0, keys[to].length - 1);
+        } else {
+            column = clamp(column + indent(line) - indent(to), 0, keys[to].length - 1);
+        }
+        line = to;
+    }
+    // Returns whether the key did something here.
+    public function handle(key: string) -> bool {
+        if key == Key.LeftArrow && column > 0 {
+            column -= 1;
+        } else if key == Key.RightArrow && column < keys[line].length - 1 {
+            column += 1;
+        } else if key == Key.UpArrow && line > 0 {
+            change-line(line - 1);
+        } else if key == Key.DownArrow && line < Letters.last {
+            change-line(line + 1);
+        } else if key == Key.Return {
+            press(line, column);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    for letters[y] in root.keys: HorizontalLayout {
+        spacing: 4px;
+        alignment: y == Letters.last ? LayoutAlignment.stretch : LayoutAlignment.center;
+        for key[x] in letters: LetterKey {
+            text: key;
+            selected: root.active && root.line == y && root.column == x;
+            clicked => { root.press(y, x); }
+        }
+    }
+}
+
+// What has been typed with the remote control.
+export component TypedText inherits Rectangle {
+    in property <string> text;
+    in property <string> placeholder;
+    height: 40px;
+    border-radius: 6px;
+    background: #0b0e14;
+    clip: true;
+    Text {
+        // The end stays in view.
+        x: min(12px, parent.width - self.width - 12px);
+        text: root.text == "" && root.placeholder != "" ? root.placeholder : root.text + "_";
+        color: root.text == "" ? Theme.dim : Theme.text;
+        font-size: 18px;
+    }
+}
+
+// A control for the remote control.
+component Pad inherits FocusScope {
+    in property <string> text;
+    in property <string> value;
+    in property <bool> centred;
+    // The text only says what could be here.
+    in property <bool> empty;
+    callback pressed();
+    min-height: 40px;
+    changed has-focus => {
+        if self.has-focus {
+            Highlight.at(self.absolute-position.y, self.height);
+        }
+    }
+    key-pressed(event) => {
+        if event.text == Key.Return {
+            root.pressed();
+            return accept;
+        }
+        reject
+    }
+    Rectangle {
+        border-radius: 6px;
+        background: root.has-focus ? Theme.selected : #ffffff14;
+        TouchArea {
+            enabled: root.enabled;
+            clicked => { root.focus(); root.pressed(); }
+        }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+            Label {
+                text: root.text;
+                font-size: 15px;
+                color: root.enabled && (!root.empty || root.has-focus) ? Theme.text : Theme.dim;
+                horizontal-stretch: 1;
+                horizontal-alignment: root.centred ? center : left;
+            }
+            if root.value != "": Label { text: root.value; font-size: 15px; color: root.has-focus ? Theme.text : Theme.dim; }
+        }
+    }
+}
+
+component PickPad inherits Pad {
+    in property <[string]> model;
+    in-out property <int> current-index;
+    callback selected();
+    property <bool> asking;
+    property <int> answers: Remote.answers;
+    text: model[current-index];
+    value: "›";
+    pressed => {
+        root.asking = true;
+        Remote.choices = root.model;
+        Remote.choice = root.current-index;
+        Remote.picking = true;
+    }
+    changed answers => {
+        if root.asking {
+            root.asking = false;
+            root.focus();
+            if Remote.agreed {
+                root.current-index = Remote.choice;
+                root.selected();
+            }
+        }
+    }
+}
+
+component TypePad inherits Pad {
+    in-out property <string> content;
+    in property <string> placeholder;
+    in property <string> title;
+    in property <bool> secret;
+    property <bool> asking;
+    property <int> answers: Remote.answers;
+    empty: content == "";
+    text: content == "" ? placeholder : secret ? "••••••••" : content;
+    value: "›";
+    pressed => {
+        root.asking = true;
+        Remote.title = root.title;
+        Remote.text = root.content;
+        Remote.secret = root.secret;
+        Remote.typing = true;
+    }
+    changed answers => {
+        if root.asking {
+            root.asking = false;
+            root.focus();
+            if Remote.agreed {
+                root.content = Remote.text;
+            }
+        }
+    }
+}
+
+export component Choice inherits HorizontalLayout {
+    in property <[string]> model;
+    in-out property <int> current-index;
+    callback selected();
+    if !Remote.present: ComboBox {
+        model: root.model;
+        current-index <=> root.current-index;
+        selected => { root.selected(); }
+        changed has-focus => {
+            if self.has-focus {
+                Highlight.at(self.absolute-position.y, self.height);
+            }
+        }
+    }
+    if Remote.present: PickPad {
+        model: root.model;
+        current-index <=> root.current-index;
+        selected => { root.selected(); }
+    }
+}
+
+export component Tick inherits HorizontalLayout {
+    in property <string> text;
+    in-out property <bool> checked;
+    callback toggled();
+    if !Remote.present: CheckBox {
+        min-height: 30px;
+        text: root.text;
+        checked <=> root.checked;
+        toggled => { root.toggled(); }
+        changed has-focus => {
+            if self.has-focus {
+                Highlight.at(self.absolute-position.y, self.height);
+            }
+        }
+    }
+    if Remote.present: Pad {
+        text: root.text;
+        value: root.checked ? "On" : "Off";
+        pressed => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+export component Push inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked();
+    if !Remote.present: Button {
+        text: root.text;
+        primary: root.primary;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        changed has-focus => {
+            if self.has-focus {
+                Highlight.at(self.absolute-position.y, self.height);
+            }
+        }
+    }
+    if Remote.present: Pad {
+        text: root.text;
+        enabled: root.enabled;
+        centred: true;
+        pressed => { root.clicked(); }
+    }
+}
+
+export component Field inherits HorizontalLayout {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    // What to ask for, where that takes a page of its own.
+    in property <string> title;
+    in property <bool> secret;
+    in property <bool> enabled: true;
+    callback accepted();
+    if !Remote.present: LineEdit {
+        text <=> root.text;
+        placeholder-text: root.placeholder-text;
+        input-type: root.secret ? InputType.password : InputType.text;
+        enabled: root.enabled;
+        accepted => { root.accepted(); }
+        changed has-focus => {
+            if self.has-focus {
+                Highlight.at(self.absolute-position.y, self.height);
+            }
+        }
+    }
+    if Remote.present: TypePad {
+        content <=> root.text;
+        placeholder: root.placeholder-text;
+        title: root.title;
+        secret: root.secret;
+        enabled: root.enabled;
+    }
+}
+
+// Covers the window while the remote control picks from a list.
+export component PickPage inherits Rectangle {
+    background: #000000a0;
+    TouchArea { }
+    scope := FocusScope {
+        init => {
+            self.focus();
+            list.reveal();
+        }
+        key-pressed(event) => {
+            if event.text == Key.UpArrow {
+                Remote.choice = max(0, Remote.choice - 1);
+                list.reveal();
+            } else if event.text == Key.DownArrow {
+                Remote.choice = min(Remote.choices.length - 1, Remote.choice + 1);
+                list.reveal();
+            } else if event.text == Key.Return {
+                Remote.answer(true);
+            } else if event.text == Key.Escape || event.text == Key.Back || event.text == Key.Backspace {
+                Remote.answer(false);
+            }
+            accept
+        }
+        Rectangle {
+            width: min(root.width - 40px, 420px);
+            height: min(root.height - 40px, 24px + Remote.choices.length * 44px);
+            border-radius: 10px;
+            background: #171c26;
+            VerticalLayout {
+                padding: 12px;
+                list := ListView {
+                    function reveal() {
+                        if Remote.choice * 44px < -self.content-y {
+                            self.content-y = -Remote.choice * 44px;
+                        } else if (Remote.choice + 1) * 44px > self.visible-height - self.content-y {
+                            self.content-y = self.visible-height - (Remote.choice + 1) * 44px;
+                        }
+                    }
+                    for choice[index] in Remote.choices: Row {
+                        height: 44px;
+                        selected: index == Remote.choice;
+                        clicked => {
+                            Remote.choice = index;
+                            Remote.answer(true);
+                        }
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            Label { text: choice; font-size: 16px; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Covers the window while the remote control types.
+export component TypePage inherits Rectangle {
+    background: #000000a0;
+    TouchArea { }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape || event.text == Key.Back {
+                Remote.answer(false);
+            } else if !letters.handle(event.text) {
+                Remote.text = Remote.typed(Remote.text, event.text);
+            }
+            accept
+        }
+        Rectangle {
+            width: page.preferred-width;
+            height: page.preferred-height;
+            border-radius: 10px;
+            background: #171c26;
+            page := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Label { text: Remote.title; font-size: 18px; font-weight: 700; }
+                TypedText { text: Remote.secret ? Remote.masked(Remote.text) : Remote.text; }
+                letters := Keyboard {
+                    full: true;
+                    typed(letter) => { Remote.text = Remote.typed(Remote.text, letter); }
+                    erase => { Remote.text = Remote.typed(Remote.text, Key.Backspace); }
+                    done => { Remote.answer(true); }
+                }
+            }
+        }
+    }
+}
+
+// A page of controls. The arrow keys move between them, for remote controls.
+export component Form inherits FocusScope {
+    callback move-focus(bool);
+    // Taken before the controls, some of which would change their value.
+    capture-key-pressed(event) => {
+        if event.text == Key.UpArrow || event.text == Key.DownArrow {
+            root.move-focus(event.text == Key.DownArrow);
+            return accept;
+        }
+        reject
+    }
+}
+
+// Scrolls to the highlighted control.
+export component Page inherits ScrollView {
+    property <int> moves: Highlight.moves;
+    changed moves => {
+        if Highlight.top < root.absolute-position.y + 30px {
+            root.content-y = min(0px, root.content-y + root.absolute-position.y + 30px - Highlight.top);
+        } else if Highlight.bottom > root.absolute-position.y + root.visible-height - 30px {
+            root.content-y = max(min(0px, root.visible-height - root.content-height),
+                root.content-y - (Highlight.bottom - root.absolute-position.y - root.visible-height + 30px));
+        }
+    }
+}

@@ -1,4 +1,8 @@
-import { Button as FormButton, CheckBox, ComboBox, LineEdit, ListView, ScrollView, Palette } from "std-widgets.slint";
+import { LineEdit, ListView, Palette } from "std-widgets.slint";
+import { Label, Row, Theme } from "theme.slint";
+import { Choice, Field, Form, Keyboard, Page, PickPage, Push, Remote, Tick, TypePage, TypedText } from "forms.slint";
+
+export { Remote }
 
 export struct ChannelRow {
     number: int,
@@ -77,24 +81,6 @@ export struct SubtitlePlace {
     down: float,
 }
 
-global Theme {
-    out property <color> panel: #10141ce8;
-    out property <color> selected: #2b6cff;
-    out property <color> text: #f4f6fa;
-    out property <color> dim: #aab3c2;
-    out property <length> row: 62px;
-}
-
-component Row inherits Rectangle {
-    in property <bool> selected;
-    callback clicked <=> touch.clicked;
-    height: Theme.row;
-    border-radius: 6px;
-    background: selected ? Theme.selected : touch.has-hover ? #ffffff14 : transparent;
-    touch := TouchArea { }
-    @children
-}
-
 // A button for fingers and mice, outside of forms. It has no outline: preparing
 // to draw the first one stops the interface for a second or more on televisions.
 component Button inherits Rectangle {
@@ -115,123 +101,12 @@ component Button inherits Rectangle {
     }
 }
 
-// The letters for typing with a remote control.
-global Letters {
-    out property <[[string]]> rows: [
-        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-        ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-        ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
-        ["z", "x", "c", "v", "b", "n", "m"],
-        // Delete, space and clear, which are wider.
-        ["", " ", ""],
-    ];
-    out property <int> last: 4;
-    // How many keys further right a row starts.
-    pure public function indent(row: int) -> int {
-        row == 3 ? 1 : 0
-    }
-}
-
-component LetterKey inherits Rectangle {
-    in property <string> text;
-    in property <bool> selected;
-    callback clicked <=> touch.clicked;
-    height: 40px;
-    horizontal-stretch: 1;
-    preferred-width: 0px;
-    border-radius: 6px;
-    background: selected ? Theme.selected : #ffffff14;
-    touch := TouchArea { }
-    Text {
-        text: root.text;
-        color: Theme.text;
-        font-size: 17px;
-    }
-}
-
 // An image, because not every device has a font with a star, and preparing to
 // draw the first pointed shape stops the interface like the first outline.
 component Star inherits Image {
     width: 18px;
     height: 18px;
     source: @image-url("star.svg");
-}
-
-component Label inherits Text {
-    color: Theme.text;
-    overflow: elide;
-    vertical-alignment: center;
-}
-
-// Where the highlighted control is, so that forms can bring it into view.
-global Highlight {
-    in-out property <length> top;
-    in-out property <length> bottom;
-    in-out property <int> moves;
-    public function at(top: length, height: length) {
-        self.top = top;
-        self.bottom = top + height;
-        self.moves += 1;
-    }
-}
-
-component Choice inherits ComboBox {
-    changed has-focus => {
-        if self.has-focus {
-            Highlight.at(self.absolute-position.y, self.height);
-        }
-    }
-}
-
-component Tick inherits CheckBox {
-    min-height: 30px;
-    changed has-focus => {
-        if self.has-focus {
-            Highlight.at(self.absolute-position.y, self.height);
-        }
-    }
-}
-
-component Push inherits FormButton {
-    changed has-focus => {
-        if self.has-focus {
-            Highlight.at(self.absolute-position.y, self.height);
-        }
-    }
-}
-
-component Field inherits LineEdit {
-    changed has-focus => {
-        if self.has-focus {
-            Highlight.at(self.absolute-position.y, self.height);
-        }
-    }
-}
-
-// A page of controls. The arrow keys move between them, for remote controls.
-component Form inherits FocusScope {
-    callback move-focus(bool);
-    // Taken before the controls, some of which would change their value.
-    capture-key-pressed(event) => {
-        if event.text == Key.UpArrow || event.text == Key.DownArrow {
-            root.move-focus(event.text == Key.DownArrow);
-            return accept;
-        }
-        reject
-    }
-}
-
-// Scrolls to the highlighted control.
-component Page inherits ScrollView {
-    property <int> moves: Highlight.moves;
-    changed moves => {
-        if Highlight.top < root.absolute-position.y + 30px {
-            root.content-y = min(0px, root.content-y + root.absolute-position.y + 30px - Highlight.top);
-        } else if Highlight.bottom > root.absolute-position.y + root.visible-height - 30px {
-            root.content-y = max(min(0px, root.visible-height - root.content-height),
-                root.content-y - (Highlight.bottom - root.absolute-position.y - root.visible-height + 30px));
-        }
-    }
 }
 
 component LanguageSettings inherits VerticalLayout {
@@ -418,10 +293,8 @@ export component MainWindow inherits Window {
     callback choose-menu(int);
     callback change-volume(float);
     // Runs on a television, with a remote control.
-    in property <bool> television;
+    in-out property <bool> television <=> Remote.present;
     callback open-options();
-    // Without its last letter.
-    pure callback shorten(string) -> string;
     // To the next control, or to the one before.
     callback move-focus(bool);
     // Covers everything else, which must not take the highlight then.
@@ -942,64 +815,28 @@ export component MainWindow inherits Window {
         // The letters are for remote controls. They have the ring until it
         // moves to the results.
         property <bool> on-letters: root.television;
-        property <int> line: 1;
-        property <int> column;
-        property <int> line-end: Letters.rows[line].length - 1;
+        property <string> query;
         function type(text: string) {
-            field.text = text;
+            query = text;
             root.search(text);
             found.content-y = 0;
         }
-        function erase() {
-            type(root.shorten(field.text));
-        }
-        function press-letter(line: int, column: int) {
-            if line == Letters.last && column == 0 {
-                erase();
-            } else if line == Letters.last && column == 2 {
-                type("");
-            } else {
-                type(field.text + Letters.rows[line][column]);
-            }
-        }
-        // Moves the ring to the key above or below.
-        function change-line(to: int) {
-            if to == Letters.last {
-                column = column < 2 ? 0 : column < 5 ? 1 : 2;
-            } else if line == Letters.last {
-                column = column * 3;
-            } else {
-                column = clamp(column + Letters.indent(line) - Letters.indent(to), 0, Letters.rows[to].length - 1);
-            }
-            line = to;
-        }
-        function move-ring(event: KeyEvent) -> EventResult {
-            if event.text == Key.LeftArrow {
-                if !on-letters {
-                    on-letters = true;
-                } else if column > 0 {
-                    column -= 1;
+        function move-ring(key: string) -> bool {
+            if on-letters {
+                if letters.handle(key) {
+                    return true;
                 }
-            } else if event.text == Key.RightArrow {
-                if on-letters && column < line-end {
-                    column += 1;
-                } else if root.results.length > 0 {
+                if key == Key.RightArrow && root.results.length > 0 {
                     on-letters = false;
                 }
-            } else if on-letters && event.text == Key.UpArrow {
-                if line > 0 {
-                    change-line(line - 1);
-                }
-            } else if on-letters && event.text == Key.DownArrow {
-                if line < Letters.last {
-                    change-line(line + 1);
-                }
-            } else if on-letters && event.text == Key.Return {
-                press-letter(line, column);
-            } else {
-                return reject;
+                // The results stay where they are while the ring is here.
+                return key == Key.LeftArrow || key == Key.RightArrow || key == Key.UpArrow || key == Key.DownArrow;
             }
-            accept
+            if key == Key.LeftArrow {
+                on-letters = true;
+                return true;
+            }
+            key == Key.RightArrow
         }
         function select-result(index: int) {
             if root.results.length > 0 {
@@ -1013,9 +850,14 @@ export component MainWindow inherits Window {
         }
 
         FocusScope {
+            init => {
+                if root.television {
+                    self.focus();
+                }
+            }
             // Taken before the text field, which keeps the other keys.
             capture-key-pressed(event) => {
-                if root.television && move-ring(event) == EventResult.accept {
+                if root.television && move-ring(event.text) {
                     return accept;
                 }
                 if event.text == Key.Escape {
@@ -1028,6 +870,10 @@ export component MainWindow inherits Window {
                     select-result(root.result-selected - 7);
                 } else if event.text == Key.PageDown {
                     select-result(root.result-selected + 7);
+                } else if root.television && event.text == Key.Return {
+                    choose(root.result-selected);
+                } else if root.television {
+                    type(Remote.typed(query, event.text));
                 } else {
                     return reject;
                 }
@@ -1036,39 +882,35 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
-                field := LineEdit {
+                if root.television: TypedText {
+                    vertical-stretch: 0;
+                    text: query;
+                    placeholder: "Search all channels";
+                }
+                if !root.television: LineEdit {
+                    text <=> query;
                     placeholder-text: "Search all channels";
                     vertical-stretch: 0;
                     font-size: 18px;
                     init => { self.focus(); }
-                    edited(text) => {
-                        root.search(text);
-                        found.content-y = 0;
-                    }
+                    edited(text) => { type(text); }
                     accepted => { choose(root.result-selected); }
                 }
                 HorizontalLayout {
                     vertical-stretch: 1;
-                    spacing: 16px;
-                    if root.television: VerticalLayout {
-                        width: 376px;
-                        spacing: 4px;
-                        alignment: start;
-                        for letters[y] in Letters.rows: HorizontalLayout {
-                            spacing: 4px;
-                            alignment: y == Letters.last ? LayoutAlignment.stretch : LayoutAlignment.center;
-                            for key[x] in letters: LetterKey {
-                                preferred-width: 34px;
-                                text: y < Letters.last ? key : x == 0 ? "Delete" : x == 1 ? "Space" : "Clear";
-                                selected: on-letters && line == y && column == x;
-                                clicked => { press-letter(y, x); }
-                            }
-                        }
+                    spacing: root.television ? 16px : 0px;
+                    letters := Keyboard {
+                        visible: root.television;
+                        width: root.television ? 376px : 0px;
+                        active: on-letters;
+                        typed(letter) => { type(query + letter); }
+                        erase => { type(Remote.typed(query, Key.Backspace)); }
+                        clear => { type(""); }
                     }
                     VerticalLayout {
                         horizontal-stretch: 1;
                         if root.results.length == 0: Text {
-                            text: field.text == "" ? "Type part of a channel's name." : "No channel matches.";
+                            text: query == "" ? "Type part of a channel's name." : "No channel matches.";
                             color: Theme.dim;
                             font-size: 15px;
                         }
@@ -1272,6 +1114,7 @@ export component MainWindow inherits Window {
                             Label { text: "Address"; font-size: 15px; }
                             Field {
                                 text <=> root.address;
+                                title: "Address of the receiver";
                                 placeholder-text: "192.168.1.10";
                                 enabled: !root.connecting;
                                 accepted => { root.connect(); }
@@ -1287,6 +1130,7 @@ export component MainWindow inherits Window {
                                     Label { text: "User name"; font-size: 14px; width: 110px; vertical-alignment: center; }
                                     Field {
                                         text <=> root.user;
+                                        title: "User name";
                                         placeholder-text: "root";
                                         enabled: !root.connecting;
                                         accepted => { root.connect(); }
@@ -1297,7 +1141,8 @@ export component MainWindow inherits Window {
                                     Label { text: "Password"; font-size: 14px; width: 110px; vertical-alignment: center; }
                                     Field {
                                         text <=> root.password;
-                                        input-type: InputType.password;
+                                        title: "Password";
+                                        secret: true;
                                         enabled: !root.connecting;
                                         accepted => { root.connect(); }
                                     }
@@ -1307,6 +1152,7 @@ export component MainWindow inherits Window {
                                     Label { text: "Stream port"; font-size: 14px; width: 110px; vertical-alignment: center; }
                                     Field {
                                         text <=> root.stream-port;
+                                        title: "Stream port";
                                         placeholder-text: "8001";
                                         enabled: !root.connecting;
                                         accepted => { root.connect(); }
@@ -1314,7 +1160,7 @@ export component MainWindow inherits Window {
                                 }
                             }
                             if root.more-options: Text {
-                                text: "The password is kept encrypted in your computer's password store.";
+                                text: "The password is kept encrypted in this device's password store.";
                                 color: Theme.dim;
                                 font-size: 13px;
                                 wrap: word-wrap;
@@ -1407,8 +1253,13 @@ export component MainWindow inherits Window {
         VerticalLayout {
             alignment: center;
             spacing: 10px;
+            Image { source: @image-url("../../../assets/logo.svg"); height: 120px; }
             Text { text: "Bolt TV"; color: Theme.text; font-size: 32px; font-weight: 700; horizontal-alignment: center; }
             Text { text: "Connecting to your receiver…"; color: Theme.dim; font-size: 15px; horizontal-alignment: center; }
         }
     }
+
+    // Over the forms that they belong to.
+    if Remote.picking: PickPage { }
+    if Remote.typing: TypePage { }
 }
