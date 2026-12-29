@@ -17,6 +17,7 @@ import time
 CLIP = (pathlib.Path(__file__).parent / "clip.mpegts").read_bytes()
 CLIP_SECONDS = 12
 CHANNEL = "1:0:1:1:1:1:C00000:0:0:0:"
+SETTINGS = {"address": "127.0.0.1:8080", "channel": CHANNEL, "volume": 0.0}
 
 
 class Web(http.server.BaseHTTPRequestHandler):
@@ -68,6 +69,12 @@ class Stream(http.server.BaseHTTPRequestHandler):
             pass  # The app closed the stream.
 
 
+def start_receiver():
+    for port, handler in ((8080, Web), (8001, Stream)):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
 def settings_folder():
     if sys.platform == "win32":
         return pathlib.Path(os.environ["APPDATA"])
@@ -81,13 +88,10 @@ def main():
         sys.exit("This replaces Bolt TV's settings, so it only runs on build servers.")
     app, pictures = sys.argv[1], pathlib.Path(sys.argv[2])
     pictures.mkdir(parents=True, exist_ok=True)
-    for port, handler in ((8080, Web), (8001, Stream)):
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+    start_receiver()
     folder = settings_folder() / "bolt-tv"
     folder.mkdir(parents=True, exist_ok=True)
-    settings = {"address": "127.0.0.1:8080", "channel": CHANNEL, "volume": 0.0}
-    (folder / "config.json").write_text(json.dumps(settings))
+    (folder / "config.json").write_text(json.dumps(SETTINGS))
     # After each picture: nothing, nothing, open the guide, open the settings.
     environment = os.environ | {
         "BOLT_SELF_TEST": str(pictures.resolve()),
@@ -107,4 +111,5 @@ def main():
         sys.exit("the app did not play the test channel")
 
 
-main()
+if __name__ == "__main__":
+    main()

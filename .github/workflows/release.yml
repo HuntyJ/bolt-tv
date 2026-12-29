@@ -1,5 +1,9 @@
-# Builds and tests the apps for Windows, macOS and Linux. For a version tag such as
-# v0.1.0-beta.1, also publishes them as a release.
+# Builds and tests the apps for Windows, macOS, Linux and Android. For a version tag
+# such as v0.1.0-beta.1, also publishes them as a release.
+#
+# Releases for Android need the secrets ANDROID_KEYSTORE (the key file in Base64)
+# and ANDROID_KEYSTORE_PASSWORD. Android only installs an update that is signed with
+# the same key as the version before.
 name: Release
 
 on:
@@ -148,9 +152,81 @@ jobs:
           name: app-linux
           path: bolt-tv-linux-x64.tar.gz
 
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - run: rustup target add armv7-linux-androideabi aarch64-linux-android
+      - name: Get the signing key
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "The secret ANDROID_KEYSTORE is missing." >&2
+            exit 1
+          fi
+          base64 -d <<< "$KEYSTORE" > "$RUNNER_TEMP/release.keystore"
+          echo "BOLT_KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          BOLT_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          # Has to grow with every release.
+          BOLT_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          crates/bolt-android/android.sh bolt-tv-android.apk armv7-linux-androideabi aarch64-linux-android
+          tools=$(printf '%s\n' "$ANDROID_HOME/build-tools"/* | sort -V | tail -1)
+          "$tools/apksigner" verify --print-certs bolt-tv-android.apk
+          "$tools/aapt2" dump badging bolt-tv-android.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-android
+          path: bolt-tv-android.apk
+
+  # Shows whether the app starts, plays and listens to the remote control. The
+  # emulator needs a version of its own, and says nothing about how smoothly
+  # televisions play.
+  android-emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IMAGE: system-images;android-34;android-tv;x86
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - run: rustup target add i686-linux-android
+      - name: Build
+        run: BOLT_DEBUGGABLE=1 crates/bolt-android/android.sh emulator.apk i686-linux-android
+      - name: Install the emulator
+        run: |
+          tools=$ANDROID_HOME/cmdline-tools/latest/bin
+          (yes || true) | "$tools/sdkmanager" --licenses > /dev/null
+          "$tools/sdkmanager" --install emulator platform-tools "$IMAGE" > /dev/null
+          echo no | "$tools/avdmanager" create avd -n tv -k "$IMAGE" -d tv_1080p
+          sudo chmod a+rw /dev/kvm
+      - name: Start the app
+        run: |
+          export PATH=$ANDROID_HOME/platform-tools:$PATH
+          "$ANDROID_HOME/emulator/emulator" -avd tv -no-window -no-audio -no-boot-anim \
+            -no-snapshot -gpu swiftshader_indirect -memory 2048 > emulator.txt 2>&1 &
+          if ! timeout 300 adb wait-for-device shell \
+              'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'; then
+            cat emulator.txt
+            exit 1
+          fi
+          python3 .github/smoke/android.py emulator.apk pictures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures-android
+          path: pictures
+          if-no-files-found: ignore
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, macos, linux]
+    needs: [windows, macos, linux, android, android-emulator]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -165,7 +241,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          (cd apps && sha256sum *.zip *.tar.gz > SHA256SUMS.txt)
+          (cd apps && sha256sum *.zip *.tar.gz *.apk > SHA256SUMS.txt)
           cat > notes.md <<'END'
           An early test version. You need an Enigma2 receiver with OpenWebif on your home network.
 
@@ -175,7 +251,9 @@ jobs:
 
           **Linux** (64-bit Intel and AMD): download `bolt-tv-linux-x64.tar.gz`, extract it and start `bolt-tv`. It needs glibc 2.35 or later, ALSA, Fontconfig and a graphics driver with Vulkan.
 
-          The Windows and macOS versions have been tested only by automatic checks so far, not with a real receiver.
+          **Android** (8 or later, for televisions and streaming sticks): install `bolt-tv-android.apk`, for example with the Downloader app. Android asks you to allow installing from that app first. Bolt TV is made for a remote control and has no touch controls for phones and tablets yet.
+
+          The macOS version has been tested only by automatic checks so far, not with a real receiver. The Android app has been tried on two devices, which both use its 32-bit version. The 64-bit version is untried.
           END
           gh release create "$GITHUB_REF_NAME" apps/* --verify-tag --prerelease \
             --title "Bolt TV ${GITHUB_REF_NAME#v}" --notes-file notes.md

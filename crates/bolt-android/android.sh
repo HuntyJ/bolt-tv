@@ -4,7 +4,7 @@
 # usage: android.sh <out.apk> <target>...
 #
 # Targets are Rust's, for example aarch64-linux-android. Needs ANDROID_HOME
-# with a platform, build tools and an NDK, and a JDK for signing. Signs with
+# with a platform, build tools and an NDK, Python, and a JDK for signing. Signs with
 # the key in $BOLT_KEYSTORE (password in $BOLT_KEYSTORE_PASSWORD), or else with
 # a test key that it creates. BOLT_DEBUGGABLE=1 makes an app that profilers can
 # look into.
@@ -45,10 +45,15 @@ for target in "$@"; do
     cp "$target_dir/$target/release/libbolt_android.so" "$work/lib/$abi/"
 done
 
+# The licences go into the package, as there is nothing else to put them beside.
+mkdir "$work/assets"
+cp "$here/../../LICENSE" "$work/assets/"
+(cd "$here" && python3 ../../.github/licences.py "$@") > "$work/assets/THIRD-PARTY-LICENCES.txt"
+
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$here/../../Cargo.toml")
 "$tools/aapt2" compile --dir "$here/res" -o "$work/res.zip"
 "$tools/aapt2" link -o "$work/app.apk" "$work/res.zip" --manifest "$here/AndroidManifest.xml" \
-    -I "$platform/android.jar" --min-sdk-version $min_api --target-sdk-version 36 \
+    -A "$work/assets" -I "$platform/android.jar" --min-sdk-version $min_api --target-sdk-version 36 \
     --version-code "${BOLT_VERSION_CODE:-1}" --version-name "$version" ${BOLT_DEBUGGABLE:+--debug-mode}
 # Not compressed, so that Android can load the libraries from the package.
 "$JAVA_HOME/bin/jar" --update --no-manifest --no-compress --file "$work/app.apk" -C "$work" lib

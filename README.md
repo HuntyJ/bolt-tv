@@ -2,13 +2,13 @@
 
 # Bolt TV
 
-A lightweight desktop app for watching live TV from an Enigma2 satellite or cable receiver on your home network.
+A lightweight app for watching live TV from an Enigma2 satellite or cable receiver on your home network. It runs on computers, and on televisions with Android.
 
 Bolt TV is written in Rust. Video and audio are decoded in Rust too, without FFmpeg or other C media libraries.
 
 ## Status
 
-Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma H11S running openATV 7.6. It also works on Windows with a real receiver. The macOS version has passed automatic checks, but has not been tried with a real receiver yet. An [Android version](#android) for televisions is in progress. iOS may follow.
+Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma H11S running openATV 7.6. It also works on Windows with a real receiver. The macOS version has passed automatic checks, but has not been tried with a real receiver yet. The [Android version](#android) is made for televisions and has no touch controls for phones and tablets yet. iOS may follow.
 
 What works:
 
@@ -34,7 +34,7 @@ What does not work yet:
 
 ## Installing
 
-Download the app for Windows, macOS or Linux from the [releases](https://github.com/HuntyJ/bolt-tv/releases). It is not signed, so Windows and macOS warn you the first time you start it. The notes of each release say how to allow it.
+Download the app for Windows, macOS, Linux or Android from the [releases](https://github.com/HuntyJ/bolt-tv/releases). It does not come from an app store, so Windows, macOS and Android ask you to allow it the first time. The notes of each release say how.
 
 ## Building
 
@@ -66,9 +66,9 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -p bolt-app
 
 ### Android
 
-The Android version is unfinished and not part of the releases yet. It is made for televisions and streaming sticks with Android 8 or later, and has been tried on an NVIDIA Shield TV and a Fire TV Stick (3rd generation). On the Fire TV Stick the picture appears after about three seconds, and the menus after about eight.
+The Android version is made for televisions and streaming sticks with Android 8 or later, and has been tried on an NVIDIA Shield TV and a Fire TV Stick (3rd generation). Both use the 32-bit version. The 64-bit version is untried. On the Fire TV Stick the picture appears after about three seconds, and the menus after about eight.
 
-Building it needs an Android SDK with a platform, build tools and an NDK, and a JDK:
+Building it needs Python, an Android SDK with a platform, build tools and an NDK, and a JDK:
 
 ```sh
 rustup target add armv7-linux-androideabi aarch64-linux-android
