@@ -21,6 +21,25 @@ export struct GuideRow {
     summary: string,
 }
 
+// Places in the grid are parts of the time shown, from 0 to 1.
+export struct GridCell {
+    left: float,
+    width: float,
+    title: string,
+    known: bool,
+}
+
+export struct GridRow {
+    name: string,
+    playing: bool,
+    cells: [GridCell],
+}
+
+export struct GridTime {
+    place: float,
+    label: string,
+}
+
 export struct MenuRow {
     name: string,
     detail: string,
@@ -111,6 +130,32 @@ export component MainWindow inherits Window {
     in property <[GuideRow]> guide;
     in-out property <bool> guide-open;
 
+    in property <[GridRow]> grid;
+    in property <[GridTime]> grid-times;
+    in property <string> grid-day;
+    in property <int> grid-row;
+    in property <int> grid-cell;
+    // Negative when the present is not on screen.
+    in property <float> grid-now;
+    in property <string> grid-channel;
+    in property <string> grid-title;
+    in property <string> grid-when;
+    in property <string> grid-about;
+    in property <bool> grid-open;
+    callback open-grid();
+    callback close-grid();
+    callback grid-rows(int);
+    callback grid-later();
+    callback grid-earlier();
+    // Hours.
+    callback grid-skip(int);
+    callback grid-go-to-now();
+    callback grid-select(int, int);
+    callback grid-change-bouquet(int);
+    property <length> grid-line: 44px;
+    // The part above the grid, for details and the picture.
+    property <length> grid-top: root.height * 0.34;
+
     in property <[string]> languages;
     in-out property <int> first-language;
     in-out property <int> second-language;
@@ -168,11 +213,19 @@ export component MainWindow inherits Window {
         }
     }
 
+    public function reveal-grid() {
+        if root.grid-row * root.grid-line < -grid-list.content-y {
+            grid-list.content-y = -root.grid-row * root.grid-line;
+        } else if (root.grid-row + 1) * root.grid-line > grid-list.visible-height - grid-list.content-y {
+            grid-list.content-y = grid-list.visible-height - (root.grid-row + 1) * root.grid-line;
+        }
+    }
+
     screen := Image {
-        width: min(root.width, root.height * root.shown-aspect);
+        width: root.grid-open ? min(root.width * 0.45, (root.grid-top - 24px) * root.shown-aspect) : min(root.width, root.height * root.shown-aspect);
         height: self.width / root.shown-aspect;
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
+        x: root.grid-open ? root.width - self.width - 12px : (root.width - self.width) / 2;
+        y: root.grid-open ? 12px : (root.height - self.height) / 2;
         source: root.video;
         image-fit: fill;
     }
@@ -241,6 +294,48 @@ export component MainWindow inherits Window {
                 }
                 return accept;
             }
+            if root.grid-open && !root.guide-open {
+                if event.text == Key.Escape || event.text == Key.Backspace || event.text == Key.Back || event.text == "g" {
+                    root.close-grid();
+                    return accept;
+                } else if event.text == Key.UpArrow {
+                    root.grid-rows(-1);
+                    return accept;
+                } else if event.text == Key.DownArrow {
+                    root.grid-rows(1);
+                    return accept;
+                } else if event.text == Key.PageUp {
+                    root.grid-rows(-8);
+                    return accept;
+                } else if event.text == Key.PageDown {
+                    root.grid-rows(8);
+                    return accept;
+                } else if event.text == Key.LeftArrow {
+                    if event.modifiers.control { root.grid-skip(-24); } else { root.grid-earlier(); }
+                    return accept;
+                } else if event.text == Key.RightArrow {
+                    if event.modifiers.control { root.grid-skip(24); } else { root.grid-later(); }
+                    return accept;
+                } else if event.text == Key.Home {
+                    root.grid-go-to-now();
+                    return accept;
+                } else if event.text == Key.Tab {
+                    root.grid-change-bouquet(1);
+                    return accept;
+                } else if event.text == Key.Backtab {
+                    root.grid-change-bouquet(-1);
+                    return accept;
+                } else if event.text == Key.Return {
+                    root.tune(root.grid-row);
+                    return accept;
+                } else if event.text == "b" {
+                    root.toggle-favourite(root.grid-row);
+                    return accept;
+                } else if event.text == "G" {
+                    root.open-guide(root.grid-row);
+                    return accept;
+                }
+            }
             if event.text == Key.Escape || event.text == Key.Backspace || event.text == Key.Back {
                 if root.guide-open {
                     root.guide-open = false;
@@ -266,6 +361,8 @@ export component MainWindow inherits Window {
             } else if event.text == "-" {
                 root.change-volume(-0.05);
             } else if event.text == "g" {
+                root.open-grid();
+            } else if event.text == "G" {
                 if root.guide-open {
                     root.guide-open = false;
                 } else {
@@ -304,6 +401,124 @@ export component MainWindow inherits Window {
         }
     }
 
+    grid-panel := Rectangle {
+        visible: root.connected && root.grid-open;
+        property <length> names: min(200px, root.width * 0.25);
+        property <length> across: self.width - self.names - 12px;
+        // Clicking outside the grid itself goes back to the picture.
+        TouchArea { clicked => { root.close-grid(); keys.focus(); } }
+
+        VerticalLayout {
+            x: 20px;
+            y: 14px;
+            width: screen.x - 40px;
+            height: root.grid-top - 20px;
+            spacing: 4px;
+            Label { text: root.grid-channel; color: Theme.dim; font-size: 15px; }
+            Label { text: root.grid-title; font-size: 22px; font-weight: 700; }
+            Label { text: root.grid-when; font-size: 15px; }
+            Text {
+                text: root.grid-about;
+                color: Theme.dim;
+                font-size: 14px;
+                wrap: word-wrap;
+                overflow: elide;
+                vertical-stretch: 1;
+                min-height: 0px;
+            }
+        }
+
+        Rectangle {
+            y: root.grid-top;
+            height: parent.height - self.y;
+            background: #10141c;
+            TouchArea { }
+            VerticalLayout {
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    Button { text: "‹"; clicked => { root.grid-change-bouquet(-1); keys.focus(); } }
+                    Button { text: "›"; clicked => { root.grid-change-bouquet(1); keys.focus(); } }
+                    Label { text: root.bouquet; font-size: 18px; font-weight: 700; horizontal-stretch: 1; }
+                    Button { text: "Earlier"; clicked => { root.grid-skip(-2); keys.focus(); } }
+                    Button { text: "Now"; clicked => { root.grid-go-to-now(); keys.focus(); } }
+                    Button { text: "Later"; clicked => { root.grid-skip(2); keys.focus(); } }
+                    Button { text: "Next day"; clicked => { root.grid-skip(24); keys.focus(); } }
+                }
+                Rectangle {
+                    height: 26px;
+                    Label { x: 12px; width: grid-panel.names - 12px; height: 100%; text: root.grid-day; font-size: 14px; font-weight: 600; }
+                    for time in root.grid-times: Label {
+                        x: grid-panel.names + grid-panel.across * time.place + 4px;
+                        height: 100%;
+                        text: time.label;
+                        color: Theme.dim;
+                        font-size: 14px;
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    grid-list := ListView {
+                        for line[row] in root.grid: Rectangle {
+                            height: root.grid-line;
+                            name-touch := TouchArea {
+                                width: grid-panel.names;
+                                x: 0;
+                                clicked => { root.tune(row); keys.focus(); }
+                            }
+                            Label {
+                                x: 12px;
+                                width: grid-panel.names - 20px;
+                                height: 100%;
+                                text: line.name;
+                                color: line.playing ? #7fa8ff : Theme.text;
+                                font-size: 14px;
+                                font-weight: 600;
+                            }
+                            for cell[index] in line.cells: Rectangle {
+                                property <bool> chosen: row == root.grid-row && index == root.grid-cell;
+                                x: grid-panel.names + grid-panel.across * cell.left;
+                                y: 1px;
+                                width: max(1px, grid-panel.across * cell.width - 2px);
+                                height: parent.height - 2px;
+                                border-radius: 4px;
+                                clip: true;
+                                background: chosen ? Theme.selected : !cell.known ? #ffffff08 : cell-touch.has-hover ? #ffffff30 : #ffffff1a;
+                                cell-touch := TouchArea {
+                                    clicked => {
+                                        if chosen { root.tune(row); } else { root.grid-select(row, index); }
+                                        keys.focus();
+                                    }
+                                }
+                                Label {
+                                    x: 8px;
+                                    width: max(0px, parent.width - 12px);
+                                    height: 100%;
+                                    text: cell.title;
+                                    color: cell.known || chosen ? Theme.text : Theme.dim;
+                                    font-size: 14px;
+                                }
+                            }
+                        }
+                    }
+                    if root.grid.length == 0: Text {
+                        x: 12px;
+                        y: 12px;
+                        text: "No favourites yet. Press Tab for the next bouquet.";
+                        color: Theme.dim;
+                        font-size: 15px;
+                    }
+                    if root.grid-now >= 0: Rectangle {
+                        x: grid-panel.names + grid-panel.across * root.grid-now;
+                        width: 2px;
+                        background: #ff5a4d;
+                    }
+                }
+            }
+        }
+    }
+
     if root.connected && root.status != "": Rectangle {
         width: min(root.width - 40px, message.preferred-width + 48px);
         height: message.preferred-height + 28px;
@@ -321,7 +536,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.connected && !root.panel && root.banner: Rectangle {
+    if root.connected && !root.panel && !root.grid-open && root.banner: Rectangle {
         x: 32px;
         width: root.width - 64px;
         height: 104px;
@@ -408,7 +623,10 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 Label { text: root.totals; color: Theme.dim; font-size: 13px; horizontal-stretch: 1; }
                 Label { text: root.clock; color: Theme.dim; font-size: 13px; }
-                Rectangle { width: 10px; }
+            }
+            HorizontalLayout {
+                Button { text: "Guide"; clicked => { root.open-grid(); keys.focus(); } }
+                Rectangle { width: 6px; }
                 Button { text: "Search"; clicked => { root.open-search(); } }
                 Rectangle { width: 6px; }
                 Button { text: "Sound"; clicked => { root.open-sound(); keys.focus(); } }
@@ -424,7 +642,7 @@ export component MainWindow inherits Window {
         visible: root.connected && root.guide-open;
         x: root.panel ? side.width : 0;
         width: min(root.width - self.x, 640px);
-        background: Theme.panel;
+        background: root.grid-open ? #10141c : Theme.panel;
         TouchArea { }
         VerticalLayout {
             padding: 16px;

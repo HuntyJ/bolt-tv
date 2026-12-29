@@ -10,7 +10,8 @@ Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma 
 
 What works:
 
-- All the receiver's bouquets and channels, with the programme guide
+- All the receiver's bouquets and channels
+- A programme guide for the week ahead, as a grid or for one channel
 - MPEG-2 (standard definition), H.264 and H.265 video, including interlaced channels
 - 4K (UHD) channels, with HDR pictures converted for normal screens
 - H.265 decoding on the graphics card, or on the processor where that is not possible
@@ -68,13 +69,31 @@ The receiver needs OpenWebif, which most Enigma2 images include, and streaming o
 | Esc | Show or hide the channel list |
 | / or Ctrl+F | Search all channels |
 | B | Add the channel to your favourites, or remove it |
-| G | Programme guide |
+| G | Programme guide for the bouquet |
+| Shift+G | Programme guide for one channel |
 | A | Sound tracks for this channel |
 | T | Subtitles for this channel |
 | W | Stretch a 4:3 picture, or show it in its original shape |
 | + / - | Volume |
 | F or F11 | Full screen |
 | S | Settings |
+
+### Programme guide
+
+Press **G** for the guide. The channel you are watching keeps playing in the corner.
+
+| Key | Action |
+| --- | --- |
+| Up / Down, Page Up / Page Down | Move between channels |
+| Left / Right | Move between programmes |
+| Ctrl+Left / Ctrl+Right | Go back or forward a day |
+| Home | Go back to now |
+| Tab / Shift+Tab | Next or previous bouquet |
+| Enter | Watch the selected channel |
+| Shift+G | Show everything known about the selected channel's programmes |
+| G or Esc | Close the guide |
+
+With a mouse, click a programme to read about it, and click it again or click the channel's name to watch. The guide is only as complete as what the receiver has collected.
 
 ### Favourites and search
 

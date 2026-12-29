@@ -239,6 +239,17 @@ impl Client {
         self.events("epgnownext", &[("bRef", bouquet)])
     }
 
+    /// Programmes of every channel in a bouquet that are on at some time from
+    /// `start`, in Unix time, until `length` seconds later.
+    pub fn bouquet_guide(&self, bouquet: &str, start: i64, length: i64) -> Result<Vec<Event>> {
+        // The end is a number of minutes, despite its name.
+        let (start, minutes) = (start.to_string(), (length / 60).to_string());
+        self.events(
+            "epgmulti",
+            &[("bRef", bouquet), ("time", &start), ("endTime", &minutes)],
+        )
+    }
+
     /// All known programmes of one channel, from the current one on.
     pub fn guide(&self, channel: &str) -> Result<Vec<Event>> {
         self.events("epgservice", &[("sRef", channel)])
@@ -433,6 +444,16 @@ mod tests {
         assert_eq!(bouquets[0].name, "Favourites");
         assert_eq!(bouquets[0].channels.len(), 1);
         assert_eq!(bouquets[0].channels[0].name, "One HD");
+    }
+
+    #[test]
+    fn asks_for_part_of_a_bouquets_guide() {
+        let (port, server) = serve(json(r#"{"events":[]}"#));
+        let events = client(port).bouquet_guide("b", 7200, 21_600).unwrap();
+        assert!(events.is_empty());
+        let request = server.join().unwrap();
+        assert!(request.contains("/api/epgmulti?"), "{request}");
+        assert!(request.contains("time=7200&endTime=360"), "{request}");
     }
 
     #[test]

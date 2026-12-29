@@ -3,6 +3,7 @@
 mod channels;
 mod config;
 mod control;
+mod grid;
 mod languages;
 mod video_surface;
 
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use bolt_enigma2::{Bouquet, Client, Event};
+use bolt_enigma2::{Bouquet, Channel, Client, Event};
 use bolt_media::output::AudioOutput;
 use bolt_media::player::{SoundChoice, Status};
 use bolt_media::subtitle::{self, Content};
@@ -22,6 +23,7 @@ use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use channels::{FAVOURITES, Place};
 use config::{Config, SoundTrack, SubtitleTrack};
 use control::Control;
+use grid::{Programmes, View};
 use video_surface::VideoSurface;
 
 slint::include_modules!();
@@ -30,6 +32,9 @@ const BANNER_TIME: Duration = Duration::from_secs(5);
 /// More matches than anyone would scroll through.
 const MOST_RESULTS: usize = 200;
 const GUIDE_REFRESH: Duration = Duration::from_secs(60);
+const NO_INFORMATION: &str = "No programme information";
+/// The grid is loaded afresh when it is opened after this long.
+const GRID_FRESH: Duration = Duration::from_secs(600);
 
 thread_local! {
     /// Lets results from other threads find the application again.
@@ -55,6 +60,9 @@ struct App {
     bouquet: Cell<usize>,
     /// Current and following programmes by channel.
     events: RefCell<HashMap<String, Vec<Event>>>,
+    /// What the grid shows, and when it was first loaded.
+    programmes: RefCell<(Programmes, Instant)>,
+    grid: Cell<Option<View>>,
     /// Bouquet and channel being watched.
     playing: Cell<Option<Place>>,
     /// Channels in the open search.
@@ -196,6 +204,8 @@ impl App {
             },
             move |app, result| match result {
                 Ok(events) => {
+                    // The grid lacks some channels that this has.
+                    app.programmes.borrow_mut().0.add(events.iter().cloned());
                     let mut by_channel: HashMap<String, Vec<Event>> = HashMap::new();
                     for event in events {
                         by_channel
@@ -207,6 +217,7 @@ impl App {
                     if app.bouquet.get() == wanted {
                         app.show_channels();
                     }
+                    app.show_grid();
                     app.show_playing();
                 }
                 // The channel list still works without programme names.
@@ -229,6 +240,7 @@ impl App {
         };
         self.window.set_panel(false);
         self.window.set_guide_open(false);
+        self.close_grid();
         if self.playing.get() == Some((bouquet, index)) {
             return;
         }
@@ -304,7 +316,9 @@ impl App {
                     .set(channels::locate(&bouquets, &playing, bouquet));
             }
         }
+        self.programmes.borrow_mut().0.changed(FAVOURITES);
         self.show_channels();
+        self.show_grid();
         let count = self.window.get_channels().row_count() as i32;
         let selected = self.window.get_selected().min(count - 1).max(0);
         self.window.set_selected(selected);
@@ -411,6 +425,213 @@ impl App {
                 }
             },
         );
+    }
+
+    /// Opens the grid at the bouquet in the channel list, or at the channel being
+    /// watched if the list is closed.
+    fn open_grid(&self) {
+        let (bouquet, row) = match self.playing.get() {
+            Some(place) if !self.window.get_panel() => place,
+            _ => (
+                self.bouquet.get(),
+                self.window.get_selected().max(0) as usize,
+            ),
+        };
+        {
+            let mut programmes = self.programmes.borrow_mut();
+            if programmes.1.elapsed() > GRID_FRESH {
+                *programmes = (Programmes::default(), Instant::now());
+            }
+        }
+        let now = Local::now().timestamp();
+        self.grid.set(Some(View::new(row, self.grid_span(), now)));
+        self.window.set_panel(false);
+        self.window.set_guide_open(false);
+        self.window.set_grid_open(true);
+        self.show_bouquet(bouquet, row);
+        self.show_grid();
+        self.window.invoke_reveal_grid();
+    }
+
+    fn close_grid(&self) {
+        self.grid.set(None);
+        self.window.set_grid_open(false);
+    }
+
+    /// How much time fits across the window with readable titles.
+    fn grid_span(&self) -> i64 {
+        let window = self.window.window();
+        let width = window.size().to_logical(window.scale_factor()).width;
+        let half_hours = ((width - 200.0) / 200.0).round().clamp(2.0, 8.0);
+        half_hours as i64 * grid::HALF_HOUR
+    }
+
+    /// Moves the selection in the open grid with `change`, which also gets the
+    /// selected row's cells and the time now.
+    fn move_grid(&self, change: impl FnOnce(&mut View, &[grid::Cell], i64)) {
+        let Some(before) = self.grid.get() else {
+            return;
+        };
+        let mut view = before;
+        {
+            let programmes = self.programmes.borrow();
+            let cells = self.channel_at(view.row).map_or(Vec::new(), |channel| {
+                programmes.0.row(&channel.reference, view.time())
+            });
+            change(&mut view, &cells, Local::now().timestamp());
+        }
+        let count = self.window.get_channels().row_count();
+        view.row = view.row.min(count.saturating_sub(1));
+        self.grid.set(Some(view));
+        if view.from == before.from {
+            self.show_grid_selection();
+        } else {
+            self.show_grid();
+        }
+        self.window.invoke_reveal_grid();
+    }
+
+    fn select_in_grid(&self, row: usize, cell: usize) {
+        self.move_grid(|view, _, _| {
+            view.row = row;
+            let programmes = self.programmes.borrow();
+            let start = self.channel_at(row).and_then(|channel| {
+                let cells = programmes.0.row(&channel.reference, view.time());
+                cells.get(cell).map(|c| c.start)
+            });
+            view.at = start.unwrap_or(view.at).max(view.from);
+        });
+    }
+
+    fn change_grid_bouquet(&self, step: isize) {
+        self.change_bouquet(step);
+        self.move_grid(|view, _, _| view.row = 0);
+        self.show_grid();
+    }
+
+    /// A channel of the bouquet on show.
+    fn channel_at(&self, index: usize) -> Option<Channel> {
+        let bouquets = self.bouquets.borrow();
+        let bouquet = bouquets.get(self.bouquet.get())?;
+        bouquet.channels.get(index).cloned()
+    }
+
+    fn show_grid(&self) {
+        let Some(view) = self.grid.get() else {
+            return;
+        };
+        self.load_grid(&view);
+        let playing = self.playing_reference();
+        let bouquets = self.bouquets.borrow();
+        let Some(bouquet) = bouquets.get(self.bouquet.get()) else {
+            return;
+        };
+        let programmes = self.programmes.borrow();
+        let rows: Vec<GridRow> = bouquet
+            .channels
+            .iter()
+            .map(|channel| {
+                let cells = programmes.0.row(&channel.reference, view.time());
+                let cells: Vec<GridCell> = cells.iter().map(|c| grid_cell(&view, c)).collect();
+                GridRow {
+                    name: channel.name.as_str().into(),
+                    playing: playing.as_ref() == Some(&channel.reference),
+                    cells: ModelRc::new(VecModel::from(cells)),
+                }
+            })
+            .collect();
+        let times: Vec<GridTime> = view
+            .time()
+            .step_by(grid::HALF_HOUR as usize)
+            .map(|time| GridTime {
+                place: view.place(time),
+                label: clock_time(time).into(),
+            })
+            .collect();
+        let w = &self.window;
+        w.set_grid(ModelRc::new(VecModel::from(rows)));
+        w.set_grid_times(ModelRc::new(VecModel::from(times)));
+        w.set_grid_day(format_time(view.from, "%a %-d %b").into());
+        drop(programmes);
+        self.show_grid_selection();
+    }
+
+    fn show_grid_selection(&self) {
+        let Some(view) = self.grid.get() else {
+            return;
+        };
+        let w = &self.window;
+        let channel = self.channel_at(view.row);
+        let programmes = self.programmes.borrow();
+        let cells = channel
+            .as_ref()
+            .map_or(Vec::new(), |c| programmes.0.row(&c.reference, view.time()));
+        let index = view.selected(&cells);
+        w.set_grid_row(view.row as i32);
+        w.set_grid_cell(index as i32);
+        w.set_grid_now(self.grid_now(&view));
+        w.set_grid_channel(channel.map(|c| c.name).unwrap_or_default().into());
+        let cell = cells.get(index);
+        let (title, when, about) = match cell.and_then(|c| Some((c, c.event?))) {
+            Some((cell, event)) => (
+                event.title.clone(),
+                format!(
+                    "{} – {}",
+                    format_time(cell.start, "%a %H:%M"),
+                    clock_time(cell.end)
+                ),
+                about(event),
+            ),
+            None => (NO_INFORMATION.to_owned(), String::new(), String::new()),
+        };
+        w.set_grid_title(title.into());
+        w.set_grid_when(when.into());
+        w.set_grid_about(about.into());
+    }
+
+    /// Where the line for the present goes, or -1 when that is not on screen.
+    fn grid_now(&self, view: &View) -> f32 {
+        let now = Local::now().timestamp();
+        if view.time().contains(&now) {
+            view.place(now)
+        } else {
+            -1.0
+        }
+    }
+
+    /// Loads what the grid shows, and the next screen after it.
+    fn load_grid(&self, view: &View) {
+        let Some(client) = self.client.borrow().clone() else {
+            return;
+        };
+        let bouquet = self.bouquet.get();
+        let ahead = view.time().start..view.time().end + view.span;
+        let pieces = self.programmes.borrow_mut().0.ask(bouquet, ahead);
+        for piece in pieces {
+            let sources = channels::sources(&self.bouquets.borrow(), bouquet);
+            let client = client.clone();
+            background(
+                move || {
+                    let mut events = Vec::new();
+                    for source in &sources {
+                        events.extend(client.bouquet_guide(source, piece, grid::PIECE)?);
+                    }
+                    Ok::<_, bolt_enigma2::Error>(events)
+                },
+                move |app, result| match result {
+                    Ok(events) => {
+                        app.programmes.borrow_mut().0.add(events);
+                        app.show_grid();
+                    }
+                    Err(e) => {
+                        app.programmes.borrow_mut().0.failed(bouquet, piece);
+                        if app.grid.get().is_some() {
+                            app.notify(format!("Could not load the guide: {e}"));
+                        }
+                    }
+                },
+            );
+        }
     }
 
     fn sound_choice(&self, channel: &str) -> SoundChoice {
@@ -731,6 +952,9 @@ impl App {
             .set_clock(Local::now().format("%H:%M").to_string().into());
         self.window
             .set_banner(self.banner_until.get().is_some_and(|until| now < until));
+        if let Some(view) = self.grid.get() {
+            self.window.set_grid_now(self.grid_now(&view));
+        }
         self.notice.borrow_mut().take_if(|(_, until)| now >= *until);
         let text = match &*self.notice.borrow() {
             Some((text, _)) => text.clone(),
@@ -790,17 +1014,43 @@ fn progress(event: &Event, now: i64) -> f32 {
 }
 
 fn clock_time(timestamp: i64) -> String {
+    format_time(timestamp, "%H:%M")
+}
+
+fn format_time(timestamp: i64, format: &str) -> String {
     match Local.timestamp_opt(timestamp, 0).earliest() {
-        Some(time) => time.format("%H:%M").to_string(),
+        Some(time) => time.format(format).to_string(),
         None => String::new(),
     }
 }
 
+/// The short and long description of a programme together.
+fn about(event: &Event) -> String {
+    let (summary, description) = (&event.summary, &event.description);
+    if summary.is_empty() || description.starts_with(summary.as_str()) {
+        description.clone()
+    } else if description.is_empty() {
+        summary.clone()
+    } else {
+        format!("{summary}\n{description}")
+    }
+}
+
+fn grid_cell(view: &View, cell: &grid::Cell) -> GridCell {
+    let left = view.place(cell.start);
+    let width = view.place(cell.end) - left;
+    // Short gaps between programmes need no explanation.
+    let gap = if width > 0.3 { NO_INFORMATION } else { "" };
+    GridCell {
+        left,
+        width,
+        title: cell.event.map_or(gap, |e| &e.title).into(),
+        known: cell.event.is_some(),
+    }
+}
+
 fn guide_row(event: &Event) -> GuideRow {
-    let time = match Local.timestamp_opt(event.start, 0).earliest() {
-        Some(time) => time.format("%a %H:%M").to_string(),
-        None => String::new(),
-    };
+    let time = format_time(event.start, "%a %H:%M");
     let summary = if event.summary.is_empty() {
         &event.description
     } else {
@@ -854,10 +1104,28 @@ fn attach_video(app: &Rc<App>) -> Result<(), slint::SetRenderingNotifierError> {
         })
 }
 
-/// Presses keys, separated by spaces: single characters or the names below.
+/// Presses keys, separated by spaces: single characters or the names below. Two
+/// numbers with a comma between them click at that place, and with an `x` resize
+/// the window.
 fn press_keys(window: &slint::Window, keys: &str) {
     use slint::platform::{Key, WindowEvent};
     for key in keys.split_whitespace() {
+        if let Some((w, h)) = key.split_once('x')
+            && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
+        {
+            window.set_size(slint::LogicalSize::new(w, h));
+            continue;
+        }
+        if let Some((x, y)) = key.split_once(',')
+            && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
+        {
+            let position = slint::LogicalPosition::new(x, y);
+            let button = slint::platform::PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+            continue;
+        }
         let text: slint::SharedString = match key {
             "Up" => Key::UpArrow.into(),
             "Down" => Key::DownArrow.into(),
@@ -866,6 +1134,10 @@ fn press_keys(window: &slint::Window, keys: &str) {
             "Enter" => Key::Return.into(),
             "Esc" => Key::Escape.into(),
             "Space" => " ".into(),
+            "Tab" => Key::Tab.into(),
+            "Home" => Key::Home.into(),
+            "PageUp" => Key::PageUp.into(),
+            "PageDown" => Key::PageDown.into(),
             other => other.into(),
         };
         window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
@@ -968,6 +1240,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bouquets: RefCell::default(),
         bouquet: Cell::new(0),
         events: RefCell::default(),
+        programmes: RefCell::new((Programmes::default(), Instant::now())),
+        grid: Cell::new(None),
         playing: Cell::new(None),
         results: RefCell::default(),
         menu: RefCell::new(Menu::Sound(Vec::new())),
@@ -1004,6 +1278,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     w.on_open_guide({
         let with = with.clone();
         move |index| with(&|app| app.open_guide(index))
+    });
+    w.on_open_grid({
+        let with = with.clone();
+        move || with(&|app| app.open_grid())
+    });
+    w.on_close_grid({
+        let with = with.clone();
+        move || with(&|app| app.close_grid())
+    });
+    w.on_grid_rows({
+        let with = with.clone();
+        move |step| {
+            with(&|app| {
+                app.move_grid(|view, _, _| view.row = view.row.saturating_add_signed(step as isize))
+            })
+        }
+    });
+    w.on_grid_later({
+        let with = with.clone();
+        move || with(&|app| app.move_grid(View::later))
+    });
+    w.on_grid_earlier({
+        let with = with.clone();
+        move || with(&|app| app.move_grid(View::earlier))
+    });
+    w.on_grid_skip({
+        let with = with.clone();
+        move |hours| {
+            with(&|app| app.move_grid(|view, _, now| view.skip(i64::from(hours) * 3600, now)))
+        }
+    });
+    w.on_grid_go_to_now({
+        let with = with.clone();
+        move || with(&|app| app.move_grid(|view, _, now| view.go_to(now)))
+    });
+    w.on_grid_select({
+        let with = with.clone();
+        move |row, cell| with(&|app| app.select_in_grid(row.max(0) as usize, cell.max(0) as usize))
+    });
+    w.on_grid_change_bouquet({
+        let with = with.clone();
+        move |step| with(&|app| app.change_grid_bouquet(step as isize))
     });
     w.on_toggle_favourite({
         let with = with.clone();
