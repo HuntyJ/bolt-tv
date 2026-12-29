@@ -90,18 +90,47 @@ impl Event {
 /// Channels without guide data have nulls where others have text.
 fn text<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
     let raw = Option::<String>::deserialize(d)?.unwrap_or_default();
-    // DVB uses U+008A as its line break. OpenWebif escapes some text for HTML;
-    // ampersands go last so that escaped escapes are undone only once.
-    Ok(raw
-        .replace('\u{8a}', "\n")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .trim()
-        .to_owned())
+    // DVB uses U+008A as its line break.
+    Ok(unescape(&raw.replace('\u{8a}', "\n")).trim().to_owned())
+}
+
+/// Undoes the escapes OpenWebif puts in some text for HTML, each only once.
+/// Anything else with an ampersand stays as it is.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let escape = rest.find(';').and_then(|end| {
+            let character = escaped(&rest[1..end])?;
+            Some((character, end + 1))
+        });
+        let (character, length) = escape.unwrap_or(('&', 1));
+        out.push(character);
+        rest = &rest[length..];
+    }
+    out + rest
+}
+
+/// The character that an escape stands for, given what is between `&` and `;`.
+fn escaped(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "nbsp" => Some(' '),
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => number.parse(),
+            };
+            char::from_u32(code.ok()?).filter(|c| *c == '\n' || !c.is_control())
+        }
+    }
 }
 
 fn number<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
@@ -404,6 +433,17 @@ mod tests {
         assert_eq!(bouquets[0].name, "Favourites");
         assert_eq!(bouquets[0].channels.len(), 1);
         assert_eq!(bouquets[0].channels[0].name, "One HD");
+    }
+
+    #[test]
+    fn undoes_html_escapes_once() {
+        assert_eq!(unescape("Killer&#x27;s Bodyguard"), "Killer's Bodyguard");
+        assert_eq!(unescape("&#39;Q&amp;A&#39; &lt;&#xE9;&gt;"), "'Q&A' <é>");
+        assert_eq!(unescape("&amp;quot;"), "&quot;");
+        assert_eq!(
+            unescape("Tom & Jerry; R&B &#0; &é; &"),
+            "Tom & Jerry; R&B &#0; &é; &"
+        );
     }
 
     #[test]
