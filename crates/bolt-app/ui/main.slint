@@ -117,6 +117,7 @@ export component MainWindow inherits Window {
     in property <[string]> subtitle-languages;
     in-out property <int> subtitle-language;
     in-out property <bool> free-tuner;
+    in-out property <bool> graphics-card;
     in-out property <bool> settings-open;
     callback settings-changed();
 
@@ -609,6 +610,17 @@ export component MainWindow inherits Window {
                 }
                 Text {
                     text: "This turns off the picture on the television. Recordings are never interrupted.";
+                    color: Theme.dim;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                CheckBox {
+                    text: "Use the graphics card for 4K channels";
+                    checked <=> root.graphics-card;
+                    toggled => { root.settings-changed(); }
+                }
+                Text {
+                    text: "The processor takes over where the graphics card cannot. Applies from the next channel change.";
                     color: Theme.dim;
                     font-size: 13px;
                     wrap: word-wrap;

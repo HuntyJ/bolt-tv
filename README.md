@@ -12,7 +12,8 @@ What works:
 
 - All the receiver's bouquets and channels, with the programme guide
 - MPEG-2 (standard definition), H.264 and H.265 video, including interlaced channels
-- 4K (UHD) channels on a fast computer, with HDR pictures converted for normal screens
+- 4K (UHD) channels, with HDR pictures converted for normal screens
+- H.265 decoding on the graphics card, or on the processor where that is not possible
 - MPEG, AAC, Dolby Digital and Dolby Digital Plus sound
 - DVB and teletext subtitles
 - Search, and a list of favourites
@@ -23,7 +24,7 @@ What does not work yet:
 
 - Teletext pages other than subtitles, and teletext subtitles in Greek, Cyrillic, Arabic or Hebrew letters
 - HDR output to HDR screens
-- Decoding on the graphics card
+- Decoding H.264 and MPEG-2 on the graphics card. The processor does that.
 - Channels the receiver sends still encrypted. Bolt TV does not decrypt anything.
 - Receivers that need a password
 
@@ -45,9 +46,11 @@ Use a release build for watching: debug builds are slower.
 
 ### 4K channels
 
-Bolt TV decodes 4K on the processor, which is demanding. A six-core Intel Core i7-8700K just about manages 50 pictures a second. When the computer cannot keep up, Bolt TV leaves out some pictures, so movement is less smooth but the sound stays in step.
+4K channels use H.265, which Bolt TV decodes on the graphics card if its driver supports Vulkan Video for H.265. This has only been tried on an NVIDIA GeForce RTX 4070 Ti under Linux. You can turn it off in Settings.
 
-Building for your own processor helps. The result may not start on an older computer:
+Without such a graphics card, or if it cannot handle a channel, Bolt TV decodes on the processor. For 4K that is demanding: a six-core Intel Core i7-8700K just about manages 50 pictures a second. When the computer cannot keep up, Bolt TV leaves out some pictures, so movement is less smooth but the sound stays in step.
+
+Building for your own processor helps then. The result may not start on an older computer:
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p bolt-app

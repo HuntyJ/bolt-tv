@@ -14,6 +14,8 @@ pub struct Config {
     pub volume: f32,
     /// Put the receiver in standby when its picture keeps the tuner busy.
     pub free_tuner: bool,
+    /// Decode on the graphics card where it can.
+    pub graphics_card: bool,
     /// Stretch 4:3 pictures to fill a widescreen window.
     pub stretch: bool,
     /// Preferred sound languages, best first.
@@ -49,6 +51,7 @@ impl Default for Config {
             channel: String::new(),
             volume: 1.0,
             free_tuner: true,
+            graphics_card: true,
             stretch: false,
             audio_languages: Vec::new(),
             subtitle_language: None,
@@ -99,5 +102,6 @@ mod tests {
         assert_eq!(config.address, "192.0.2.1");
         assert_eq!(config.volume, 1.0);
         assert!(config.free_tuner);
+        assert!(config.graphics_card);
     }
 }

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use rust_h264::nal::{self as avc, NalUnitType, parse_sps_info};
 use rust_h264::threading::ThreadedDecoder;
 
+use crate::gpu;
 use crate::hevc::{self, Messages, Sequence};
 use crate::shape;
 use crate::ts::Codec;
@@ -110,6 +111,10 @@ pub trait VideoDecoder: Send {
     /// Whether to leave out pictures that no other picture needs, because
     /// decoding cannot keep up.
     fn hurry(&mut self, _on: bool) {}
+    /// Whether the graphics card does the work at the moment.
+    fn on_graphics_card(&self) -> bool {
+        false
+    }
 }
 
 /// Returns `None` when there is no decoder for `codec` yet.
@@ -368,8 +373,14 @@ impl VideoDecoder for H264 {
     }
 }
 
+/// Decodes on the graphics card where possible. Joining a stream at a point
+/// that is no key picture, and anything the graphics card cannot do, takes the
+/// processor.
 struct Hevc {
-    decoder: rust_h265::Decoder,
+    engine: Engine,
+    threads: usize,
+    /// Whether the graphics card may still be of use on this channel.
+    try_card: bool,
     timestamps: Timestamps,
     start: Start,
     sequence: Sequence,
@@ -382,12 +393,19 @@ struct Hevc {
     errors: u64,
 }
 
+enum Engine {
+    /// Chosen once there is a picture to start with.
+    None,
+    Processor(Box<rust_h265::Decoder>),
+    Card(Box<gpu::Hevc>),
+}
+
 impl Hevc {
     fn new(threads: usize) -> Self {
         Self {
-            decoder: rust_h265::Decoder::new()
-                .with_display_order()
-                .with_threads(threads),
+            engine: Engine::None,
+            threads,
+            try_card: true,
             timestamps: Timestamps::default(),
             start: Start::default(),
             sequence: Sequence::default(),
@@ -399,9 +417,89 @@ impl Hevc {
         }
     }
 
-    fn emit(&mut self, f: rust_h265::Frame, out: &mut Vec<Frame>) {
+    /// Picks what decodes from here on. Leaving the processor for the graphics
+    /// card is only possible at a key picture.
+    fn choose_engine(&mut self, key: bool, pts: Option<i64>, out: &mut Vec<Frame>) {
+        if self.try_card && key && !self.on_graphics_card() {
+            if let Some(card) = gpu::Hevc::open() {
+                self.flush(out);
+                self.start = Start::default();
+                self.start.accept(true, pts);
+                self.engine = Engine::Card(Box::new(card));
+                return;
+            }
+            self.try_card = false;
+        }
+        if matches!(self.engine, Engine::None) {
+            self.timestamps = Timestamps::default();
+            self.engine = Engine::Processor(Box::new(
+                rust_h265::Decoder::new()
+                    .with_display_order()
+                    .with_threads(self.threads),
+            ));
+        }
+    }
+
+    /// Goes back to the processor, which begins at the next starting point.
+    fn leave_card(&mut self) {
+        if let Engine::Card(card) = &self.engine {
+            self.errors += card.errors();
+        }
+        self.engine = Engine::None;
+        self.try_card = false;
+        self.start = Start::default();
+        self.pairs = Pairs::default();
+    }
+
+    fn decode_on_processor(
+        &mut self,
+        nals: &[rust_h265::NalUnit],
+        restart: bool,
+        pts: Option<i64>,
+        out: &mut Vec<Frame>,
+    ) {
+        if let Some(pts) = pts {
+            self.timestamps.push(pts, restart);
+        }
+        let mut frames = Vec::new();
+        let Engine::Processor(decoder) = &mut self.engine else {
+            return;
+        };
+        for nal in nals {
+            match decoder.decode_nal(nal) {
+                Ok(frame) => frames.extend(frame),
+                Err(_) => self.errors += 1,
+            }
+            frames.extend(std::iter::from_fn(|| decoder.next_output()));
+        }
+        while decoder.next_error().is_some() {
+            self.errors += 1;
+        }
+        for frame in frames {
+            self.emit_from_processor(frame, out);
+        }
+    }
+
+    fn emit_from_processor(&mut self, f: rust_h265::Frame, out: &mut Vec<Frame>) {
         let pts = self.timestamps.pop(f.pic_order_cnt);
-        if f.chroma_format_idc != 1 || !self.start.shows(pts) {
+        if f.chroma_format_idc != 1 {
+            return;
+        }
+        let picture = gpu::Picture {
+            width: f.width,
+            height: f.height,
+            planes: [f.y, f.u, f.v].map(|plane| match plane {
+                rust_h265::PixelData::U8(p) => Samples::Bytes(p),
+                rust_h265::PixelData::U16(p) => Samples::Words(p),
+            }),
+            bit_depth: f.bit_depth,
+            pts,
+        };
+        self.emit(picture, out);
+    }
+
+    fn emit(&mut self, f: gpu::Picture, out: &mut Vec<Frame>) {
+        if !self.start.shows(f.pts) {
             return;
         }
         let fields = self.sequence.fields;
@@ -410,10 +508,7 @@ impl Hevc {
         let frame = Frame {
             width: f.width,
             height,
-            planes: [f.y, f.u, f.v].map(|plane| match plane {
-                rust_h265::PixelData::U8(p) => Samples::Bytes(p),
-                rust_h265::PixelData::U16(p) => Samples::Words(p),
-            }),
+            planes: f.planes,
             bit_depth: f.bit_depth,
             colour: Colour::coded(height, transfer, self.sequence.colour.map(|c| c.1)),
             interlaced: fields,
@@ -422,7 +517,7 @@ impl Hevc {
                 .sequence
                 .sample
                 .and_then(|sample| shape::aspect((f.width, height), sample)),
-            pts,
+            pts: f.pts,
         };
         if fields {
             out.extend(self.pairs.join(frame));
@@ -540,6 +635,7 @@ impl VideoDecoder for Hevc {
         {
             return;
         }
+        self.choose_engine(key, pts, out);
         if !self.start.shows(pts) {
             // The decoder skips pictures that need data from before the start,
             // which would leave their timestamps behind.
@@ -551,35 +647,56 @@ impl VideoDecoder for Hevc {
                 return;
             }
         }
-        if let Some(pts) = pts {
-            self.timestamps.push(pts, hevc_has_picture(data, 16..=20));
-            if let Some(lower) = messages.lower {
-                self.pairs.note(pts, lower);
-            }
+        if let (Some(pts), Some(lower)) = (pts, messages.lower) {
+            self.pairs.note(pts, lower);
         }
-        for nal in &nals {
-            match self.decoder.decode_nal(nal) {
-                Ok(Some(frame)) => self.emit(frame, out),
-                Ok(None) => {}
-                Err(_) => self.errors += 1,
-            }
-            while let Some(frame) = self.decoder.next_output() {
-                self.emit(frame, out);
-            }
+        let Engine::Card(card) = &mut self.engine else {
+            let restart = hevc_has_picture(data, 16..=20);
+            self.decode_on_processor(&nals, restart, pts, out);
+            return;
+        };
+        let mut pictures = Vec::new();
+        let result = card.decode(data, pts, &mut pictures);
+        for picture in pictures {
+            self.emit(picture, out);
         }
-        while self.decoder.next_error().is_some() {
-            self.errors += 1;
+        if result.is_err() {
+            self.leave_card();
+            // This may well be a starting point itself.
+            self.decode(data, pts, out);
         }
     }
 
+    /// Decoding can only go on at a starting point after this.
     fn flush(&mut self, out: &mut Vec<Frame>) {
-        while let Some(frame) = self.decoder.flush() {
-            self.emit(frame, out);
+        match std::mem::replace(&mut self.engine, Engine::None) {
+            Engine::None => {}
+            Engine::Processor(mut decoder) => {
+                while let Some(frame) = decoder.flush() {
+                    self.emit_from_processor(frame, out);
+                }
+            }
+            Engine::Card(mut card) => {
+                let mut pictures = Vec::new();
+                card.finish(&mut pictures);
+                self.errors += card.errors();
+                for picture in pictures {
+                    self.emit(picture, out);
+                }
+            }
         }
+        self.start = Start::default();
     }
 
     fn errors(&self) -> u64 {
-        self.errors
+        match &self.engine {
+            Engine::Card(card) => self.errors + card.errors(),
+            _ => self.errors,
+        }
+    }
+
+    fn on_graphics_card(&self) -> bool {
+        matches!(self.engine, Engine::Card(_))
     }
 
     fn hurry(&mut self, on: bool) {

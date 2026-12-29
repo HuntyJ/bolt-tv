@@ -448,6 +448,7 @@ dependencies = [
  "filmcraft-mpeg2v",
  "oxideav-ac3",
  "oxideav-core",
+ "pixelforge",
  "rust_h264",
  "rust_h265",
  "rusty_aac",
@@ -3433,6 +3434,28 @@ dependencies = [
  "atomic-waker",
  "fastrand",
  "futures-io",
+]
+
+[[package]]
+name = "pixelforge"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd3bcb6a49fc0724b11f221d653a69f7093e4327441ac46052190bf89b7dcb39"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "pixelforge-ash",
+ "thiserror 2.0.27",
+ "tracing",
+]
+
+[[package]]
+name = "pixelforge-ash"
+version = "0.38.1+1.4.352.f4c2ca3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d81c4ac49b6f49a334783c30092ad10953deb6345f6e0fc287ed49f47675232"
+dependencies = [
+ "libloading",
 ]
 
 [[package]]

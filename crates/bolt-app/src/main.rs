@@ -670,6 +670,7 @@ impl App {
         w.set_first_language(languages::index_of(config.audio_languages.first()));
         w.set_second_language(languages::index_of(config.audio_languages.get(1)));
         w.set_free_tuner(config.free_tuner);
+        w.set_graphics_card(config.graphics_card);
         w.set_stretch(config.stretch);
     }
 
@@ -680,11 +681,13 @@ impl App {
             .filter_map(languages::code_at)
             .collect();
         self.control.set_free_tuner(w.get_free_tuner());
+        bolt_media::gpu::allow(w.get_graphics_card());
         {
             let mut config = self.config.borrow_mut();
             config.audio_languages = chosen;
             config.subtitle_language = languages::code_at(w.get_subtitle_language());
             config.free_tuner = w.get_free_tuner();
+            config.graphics_card = w.get_graphics_card();
             config.stretch = w.get_stretch();
             config.save();
         }
@@ -952,6 +955,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(audio) = &audio {
         audio.queue().set_volume(config.volume);
     }
+    bolt_media::gpu::allow(config.graphics_card);
     let window = MainWindow::new()?;
     window.set_address(config.address.as_str().into());
 

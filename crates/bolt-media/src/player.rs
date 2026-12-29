@@ -69,6 +69,8 @@ pub struct Stats {
     /// Decoded too late to be shown.
     pub skipped: u64,
     pub decode_errors: u64,
+    /// Whether the graphics card decodes the picture.
+    pub graphics_card: bool,
 }
 
 struct Shared {
@@ -84,6 +86,7 @@ struct Shared {
     frames: Mutex<Frames>,
     room: Condvar,
     errors: AtomicU64,
+    graphics_card: AtomicBool,
     /// Pictures received but not yet decoded.
     waiting: AtomicU32,
     /// No sound will come, so the picture has to keep its own time.
@@ -141,6 +144,7 @@ impl Player {
             frames: Mutex::default(),
             room: Condvar::new(),
             errors: AtomicU64::new(0),
+            graphics_card: AtomicBool::new(false),
             waiting: AtomicU32::new(0),
             silent: AtomicBool::new(audio.is_none()),
         });
@@ -222,6 +226,7 @@ impl Viewer {
     pub fn stats(&self) -> Stats {
         Stats {
             decode_errors: self.shared.errors.load(Ordering::Relaxed),
+            graphics_card: self.shared.graphics_card.load(Ordering::Relaxed),
             ..lock(&self.shared.frames).stats
         }
     }
@@ -700,6 +705,9 @@ fn video_loop(units: Receiver<Unit>, shared: &Shared, audio: Option<&AudioQueue>
         let errors = decoder.errors();
         shared.errors.fetch_add(errors - counted, Ordering::Relaxed);
         counted = errors;
+        shared
+            .graphics_card
+            .store(decoder.on_graphics_card(), Ordering::Relaxed);
         for frame in out.drain(..) {
             let mut frames = lock(&shared.frames);
             while frames.ready.len() >= READY_FRAMES {
@@ -765,6 +773,7 @@ mod tests {
                 }),
                 room: Condvar::new(),
                 errors: AtomicU64::new(0),
+                graphics_card: AtomicBool::new(false),
                 waiting: AtomicU32::new(0),
                 silent: AtomicBool::new(audio.is_none()),
             }),

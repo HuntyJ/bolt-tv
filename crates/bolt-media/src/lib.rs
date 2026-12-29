@@ -2,6 +2,7 @@
 
 pub mod audio;
 mod dvb_subtitle;
+pub mod gpu;
 mod hevc;
 pub mod output;
 pub mod player;
