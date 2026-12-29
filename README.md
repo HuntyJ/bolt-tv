@@ -6,7 +6,7 @@ Bolt TV is written in Rust. Video and audio are decoded in Rust too, without FFm
 
 ## Status
 
-Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma H11S running openATV 7.6. There are test versions for Windows and macOS, which have not been tried with a real receiver yet. Android and iOS may follow.
+Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma H11S running openATV 7.6. It also works on Windows with a real receiver. The macOS version has passed automatic checks, but has not been tried with a real receiver yet. Android and iOS may follow.
 
 What works:
 
@@ -28,6 +28,7 @@ What does not work yet:
 - Decoding H.264 and MPEG-2 on the graphics card. The processor does that.
 - Channels the receiver sends still encrypted. Bolt TV does not decrypt anything.
 - Encrypted connections (HTTPS) to the receiver
+- IPTV channels, which the receiver gets from the internet. Bolt TV leaves them out of the channel list.
 
 ## Installing
 
