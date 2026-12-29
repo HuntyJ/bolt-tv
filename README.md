@@ -14,13 +14,14 @@ What works:
 - MPEG-2 (standard definition), H.264 and H.265 video, including interlaced channels
 - 4K (UHD) channels on a fast computer, with HDR pictures converted for normal screens
 - MPEG, AAC, Dolby Digital and Dolby Digital Plus sound
+- DVB and teletext subtitles
 - Search, and a list of favourites
 - Preferred sound languages, plus a separate choice for each channel
 - Freeing the receiver's tuner when the television is using it
 
 What does not work yet:
 
-- Subtitles and teletext
+- Teletext pages other than subtitles, and teletext subtitles in Greek, Cyrillic, Arabic or Hebrew letters
 - HDR output to HDR screens
 - Decoding on the graphics card
 - Channels the receiver sends still encrypted. Bolt TV does not decrypt anything.
@@ -66,6 +67,7 @@ The receiver needs OpenWebif, which most Enigma2 images include, and streaming o
 | B | Add the channel to your favourites, or remove it |
 | G | Programme guide |
 | A | Sound tracks for this channel |
+| T | Subtitles for this channel |
 | W | Stretch a 4:3 picture, or show it in its original shape |
 | + / - | Volume |
 | F or F11 | Full screen |
@@ -82,6 +84,12 @@ Search ignores accents, capitals and spaces, so `rtl 2` finds RTL2.
 Choose a first and second language in Settings. To use something else on one channel, press **A** and pick a track. Bolt TV remembers it for that channel until you choose **Automatic**.
 
 Some broadcasters use private codes instead of a language. Sky Deutschland's `qae` and `qaf` can be chosen in Settings like any other language.
+
+### Subtitles
+
+Subtitles are off at first. Press **T** to see what the channel offers and pick one. Bolt TV remembers it for that channel until you choose **Automatic**.
+
+To have subtitles on every channel, choose a language in Settings. Many channels list one set of subtitles that is empty for most programmes and another for the hard of hearing. Bolt TV then shows whichever has something to say.
 
 ### When the tuner is busy
 

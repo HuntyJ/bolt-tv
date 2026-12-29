@@ -1,4 +1,4 @@
-//! Sound languages offered in the settings.
+//! Sound and subtitle languages offered in the settings.
 
 use bolt_media::player::language_code;
 
@@ -36,9 +36,9 @@ const LANGUAGES: [(&str, &str); 29] = [
     ("qaf", "qaf (Sky)"),
 ];
 
-/// Names for a list in which the first entry means no preference.
-pub fn choices() -> Vec<slint::SharedString> {
-    std::iter::once("No preference")
+/// Names for a list in which the first entry, `none`, stands for no language.
+pub fn choices(none: &'static str) -> Vec<slint::SharedString> {
+    std::iter::once(none)
         .chain(LANGUAGES.iter().map(|(_, name)| *name))
         .map(Into::into)
         .collect()
@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn choices_and_codes_agree() {
-        assert_eq!(choices().len(), LANGUAGES.len() + 1);
+        assert_eq!(choices("Off").len(), LANGUAGES.len() + 1);
         assert_eq!(code_at(0), None);
         assert_eq!(code_at(99), None);
         for i in 1..=LANGUAGES.len() as i32 {

@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 
+use crate::subtitle::Service;
+
 const PACKET: usize = 188;
 const SYNC: u8 = 0x47;
 /// Upper bound for one PES packet, so a lost start flag cannot grow a buffer forever.
@@ -43,6 +45,8 @@ pub struct Track {
     pub codec: Codec,
     /// ISO 639-2 code as broadcast, for example `deu`.
     pub language: Option<String>,
+    /// The subtitles in this track.
+    pub services: Vec<Service>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,11 +383,44 @@ fn parse_pmt(body: &[u8]) -> Vec<Track> {
                 pid,
                 codec,
                 language,
+                services: subtitles(&descriptors),
             });
         }
         pos = end;
     }
     tracks
+}
+
+/// Lists the subtitles that a track's descriptors announce.
+fn subtitles(descriptors: &[(u8, &[u8])]) -> Vec<Service> {
+    let language = |d: &[u8]| String::from_utf8_lossy(&d[..3]).to_lowercase();
+    let mut out = Vec::new();
+    for (tag, d) in descriptors {
+        match tag {
+            0x59 => out.extend(d.as_chunks::<8>().0.iter().map(|d| Service {
+                language: language(d),
+                hard_of_hearing: d[3] >> 4 == 2,
+                page: u16::from_be_bytes([d[4], d[5]]),
+                shared_page: u16::from_be_bytes([d[6], d[7]]),
+            })),
+            // Teletext also lists its other pages here.
+            0x56 => out.extend(d.as_chunks::<5>().0.iter().filter_map(|d| {
+                let magazine = match d[3] & 7 {
+                    0 => 8,
+                    n => u16::from(n),
+                };
+                let page = magazine << 8 | u16::from(d[4]);
+                matches!(d[3] >> 3, 2 | 5).then(|| Service {
+                    language: language(d),
+                    hard_of_hearing: d[3] >> 3 == 5,
+                    page,
+                    shared_page: page,
+                })
+            })),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn parse_descriptors(mut d: &[u8]) -> Vec<(u8, &[u8])> {
@@ -554,12 +591,14 @@ mod tests {
                 Track {
                     pid: VIDEO,
                     codec: Codec::H264,
-                    language: None
+                    language: None,
+                    services: Vec::new(),
                 },
                 Track {
                     pid: AUDIO,
                     codec: Codec::Ac3,
-                    language: Some("deu".into())
+                    language: Some("deu".into()),
+                    services: Vec::new(),
                 },
             ])]
         );
@@ -689,5 +728,26 @@ mod tests {
             }
             run(&input);
         }
+    }
+
+    #[test]
+    fn lists_subtitles() {
+        let teletext = b"fre\x09\x00fre\x10\x88fre\x28\x89";
+        let pictures = b"DEU\x10\x00\x01\x00\x02deu\x24\x00\x03\x00\x03";
+        let found: Vec<_> = subtitles(&[(0x56, teletext), (0x59, pictures), (0x59, b"xx")])
+            .into_iter()
+            .map(|s| (s.language, s.hard_of_hearing, s.page, s.shared_page))
+            .collect();
+        let fre = || "fre".to_owned();
+        let deu = || "deu".to_owned();
+        assert_eq!(
+            found,
+            [
+                (fre(), false, 0x888, 0x888),
+                (fre(), true, 0x889, 0x889),
+                (deu(), false, 1, 2),
+                (deu(), true, 3, 3),
+            ]
+        );
     }
 }

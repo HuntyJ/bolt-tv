@@ -18,16 +18,28 @@ pub struct Config {
     pub stretch: bool,
     /// Preferred sound languages, best first.
     pub audio_languages: Vec<String>,
+    /// Language of subtitles to show on every channel, if any.
+    pub subtitle_language: Option<String>,
     /// Favourite channels in order, by service reference.
     pub favourites: Vec<String>,
     /// Sound tracks chosen for single channels, by service reference.
     pub channel_sound: BTreeMap<String, SoundTrack>,
+    /// Subtitles chosen for single channels, by service reference. Nothing
+    /// means that they are off there.
+    pub channel_subtitle: BTreeMap<String, Option<SubtitleTrack>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoundTrack {
     pub pid: u16,
     pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleTrack {
+    pub pid: u16,
+    pub page: u16,
+    pub language: String,
 }
 
 impl Default for Config {
@@ -39,8 +51,10 @@ impl Default for Config {
             free_tuner: true,
             stretch: false,
             audio_languages: Vec::new(),
+            subtitle_language: None,
             favourites: Vec::new(),
             channel_sound: BTreeMap::new(),
+            channel_subtitle: BTreeMap::new(),
         }
     }
 }

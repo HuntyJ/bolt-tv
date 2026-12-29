@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 use bolt_enigma2::{Bouquet, Client, Event};
 use bolt_media::output::AudioOutput;
 use bolt_media::player::{SoundChoice, Status};
+use bolt_media::subtitle::{self, Content};
 use bolt_media::ts::{Codec, Track};
 use chrono::{Local, TimeZone};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 use channels::{FAVOURITES, Place};
-use config::{Config, SoundTrack};
+use config::{Config, SoundTrack, SubtitleTrack};
 use control::Control;
 use video_surface::VideoSurface;
 
@@ -33,6 +34,14 @@ const GUIDE_REFRESH: Duration = Duration::from_secs(60);
 thread_local! {
     /// Lets results from other threads find the application again.
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+/// Entries that follow the fixed ones at the top of a menu.
+enum Menu {
+    /// After `Automatic`.
+    Sound(Vec<Track>),
+    /// After `Automatic` and `Off`.
+    Subtitles(Vec<subtitle::Id>),
 }
 
 struct App {
@@ -50,8 +59,8 @@ struct App {
     playing: Cell<Option<Place>>,
     /// Channels in the open search.
     results: RefCell<Vec<Place>>,
-    /// Tracks in the open sound list.
-    sound_tracks: RefCell<Vec<Track>>,
+    /// What the open menu offers.
+    menu: RefCell<Menu>,
     banner_until: Cell<Option<Instant>>,
     notice: RefCell<Option<(String, Instant)>>,
 }
@@ -224,9 +233,11 @@ impl App {
             return;
         }
         self.playing.set(Some((bouquet, index)));
-        self.window.set_sound_open(false);
+        self.window.set_menu_open(false);
         let sound = self.sound_choice(&channel.reference);
-        self.control.tune(client, channel.reference.clone(), sound);
+        let subtitle = self.subtitle_choice(&channel.reference);
+        self.control
+            .tune(client, channel.reference.clone(), sound, subtitle);
         self.config.borrow_mut().channel = channel.reference.clone();
         self.config.borrow().save();
         self.banner_until.set(Some(Instant::now() + BANNER_TIME));
@@ -413,6 +424,22 @@ impl App {
         }
     }
 
+    fn subtitle_choice(&self, channel: &str) -> subtitle::Choice {
+        let config = self.config.borrow();
+        match config.channel_subtitle.get(channel) {
+            Some(Some(track)) => subtitle::Choice::One(subtitle::Id {
+                pid: track.pid,
+                page: track.page,
+                language: track.language.clone(),
+            }),
+            Some(None) => subtitle::Choice::Off,
+            None => match &config.subtitle_language {
+                Some(language) => subtitle::Choice::Language(language.clone()),
+                None => subtitle::Choice::Off,
+            },
+        }
+    }
+
     fn playing_reference(&self) -> Option<String> {
         let (bouquet, index) = self.playing.get()?;
         let bouquets = self.bouquets.borrow();
@@ -434,12 +461,12 @@ impl App {
         }
         let playing = viewer.audio_track();
         let automatic = !self.config.borrow().channel_sound.contains_key(&reference);
-        let rows: Vec<SoundRow> = std::iter::once(SoundRow {
+        let rows: Vec<MenuRow> = std::iter::once(MenuRow {
             name: "Automatic".into(),
             detail: "Use the languages from Settings".into(),
             playing: false,
         })
-        .chain(tracks.iter().map(|t| SoundRow {
+        .chain(tracks.iter().map(|t| MenuRow {
             name: sound_name(t).into(),
             detail: sound_format(t.codec).into(),
             playing: Some(t.pid) == playing,
@@ -450,24 +477,155 @@ impl App {
             Some(index) if !automatic => index as i32 + 1,
             _ => 0,
         };
-        *self.sound_tracks.borrow_mut() = tracks;
-        self.window.set_sounds(ModelRc::new(VecModel::from(rows)));
-        self.window.set_sound_selected(selected);
-        self.window.set_sound_open(true);
+        self.open_menu("Sound", rows, selected, Menu::Sound(tracks));
     }
 
-    /// Applies an entry of the sound list, and remembers it for the channel.
-    fn choose_sound(&self, index: i32) {
-        self.window.set_sound_open(false);
+    fn open_menu(&self, title: &str, rows: Vec<MenuRow>, selected: i32, menu: Menu) {
+        let w = &self.window;
+        w.set_menu_title(format!("{title} on {}", w.get_playing_name()).into());
+        w.set_menu(ModelRc::new(VecModel::from(rows)));
+        w.set_menu_selected(selected);
+        w.set_menu_open(true);
+        *self.menu.borrow_mut() = menu;
+    }
+
+    /// Lists the subtitles of the channel being watched.
+    fn open_subtitles(&self) {
         let (Some(viewer), Some(reference)) = (self.control.viewer(), self.playing_reference())
         else {
             return;
         };
-        let track = usize::try_from(index)
-            .ok()
-            .and_then(|i| i.checked_sub(1))
-            .and_then(|i| self.sound_tracks.borrow().get(i).cloned());
-        let message = match &track {
+        let tracks = viewer.tracks();
+        let offered = subtitle::list(&tracks);
+        if offered.is_empty() {
+            self.notify("This channel has no subtitles".into());
+            return;
+        }
+        let selected = match self.config.borrow().channel_subtitle.get(&reference) {
+            None => 0,
+            Some(None) => 1,
+            Some(Some(_)) => {
+                let chosen = subtitle::pick(&tracks, &self.subtitle_choice(&reference));
+                let place = offered
+                    .iter()
+                    .position(|(id, ..)| chosen.first() == Some(id));
+                place.map_or(0, |place| place + 2)
+            }
+        };
+        let automatic = match &self.config.borrow().subtitle_language {
+            Some(language) => format!("{}, as in Settings", languages::name(language)),
+            None => "Off, as in Settings".to_owned(),
+        };
+        let fixed = [("Automatic", automatic), ("Off", String::new())];
+        let rows = fixed
+            .into_iter()
+            .map(|(name, detail)| (name.to_owned(), detail))
+            .chain(offered.iter().map(|(id, codec, service)| {
+                let name = languages::name(&id.language).to_owned();
+                (name, subtitle_format(*codec, service))
+            }))
+            .enumerate()
+            .map(|(index, (name, detail))| MenuRow {
+                name: name.into(),
+                detail: detail.into(),
+                playing: index == selected,
+            })
+            .collect();
+        let ids = offered.iter().map(|(id, ..)| id.clone()).collect();
+        self.open_menu("Subtitles", rows, selected as i32, Menu::Subtitles(ids));
+    }
+
+    fn choose_menu(&self, index: i32) {
+        self.window.set_menu_open(false);
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        let menu = self.menu.borrow();
+        match &*menu {
+            Menu::Sound(tracks) => {
+                self.choose_sound(index.checked_sub(1).and_then(|i| tracks.get(i)));
+            }
+            Menu::Subtitles(ids) => {
+                self.choose_subtitle(index, index.checked_sub(2).and_then(|i| ids.get(i)));
+            }
+        }
+    }
+
+    /// Applies an entry of the subtitle list, and remembers it for the channel.
+    fn choose_subtitle(&self, index: usize, id: Option<&subtitle::Id>) {
+        let (Some(viewer), Some(reference)) = (self.control.viewer(), self.playing_reference())
+        else {
+            return;
+        };
+        let message = match id {
+            Some(id) => format!("Subtitles: {}", languages::name(&id.language)),
+            None if index == 0 => "Subtitles: automatic".to_owned(),
+            None => "Subtitles off".to_owned(),
+        };
+        {
+            let mut config = self.config.borrow_mut();
+            if index == 0 {
+                config.channel_subtitle.remove(&reference);
+            } else {
+                let track = id.map(|id| SubtitleTrack {
+                    pid: id.pid,
+                    page: id.page,
+                    language: id.language.clone(),
+                });
+                config.channel_subtitle.insert(reference.clone(), track);
+            }
+            config.save();
+        }
+        viewer.set_subtitle(self.subtitle_choice(&reference));
+        self.notify(message);
+    }
+
+    fn show_subtitle(&self, content: Option<&Content>) {
+        let w = &self.window;
+        let (mut picture, mut lines) = (slint::Image::default(), Vec::new());
+        match content {
+            Some(Content::Picture(b)) => {
+                let pixels = slint::SharedPixelBuffer::clone_from_slice(&b.rgba, b.width, b.height);
+                picture = slint::Image::from_rgba8(pixels);
+                w.set_subtitle_place(SubtitlePlace {
+                    left: b.left,
+                    top: b.top,
+                    across: b.across,
+                    down: b.down,
+                });
+            }
+            Some(Content::Text(text)) => {
+                w.set_subtitle_top(text.top);
+                lines.extend(text.lines.iter().map(|spans| {
+                    let spans: Vec<SubtitleSpan> = spans
+                        .iter()
+                        .map(|span| SubtitleSpan {
+                            text: span.text.as_str().into(),
+                            colour: slint::Color::from_rgb_u8(
+                                span.rgb[0],
+                                span.rgb[1],
+                                span.rgb[2],
+                            ),
+                        })
+                        .collect();
+                    SubtitleLine {
+                        spans: ModelRc::new(VecModel::from(spans)),
+                    }
+                }));
+            }
+            None => {}
+        }
+        w.set_subtitle_picture(picture);
+        w.set_subtitle_lines(ModelRc::new(VecModel::from(lines)));
+    }
+
+    /// Applies an entry of the sound list, and remembers it for the channel.
+    fn choose_sound(&self, track: Option<&Track>) {
+        let (Some(viewer), Some(reference)) = (self.control.viewer(), self.playing_reference())
+        else {
+            return;
+        };
+        let message = match track {
             Some(t) => format!("Sound: {}", sound_name(t)),
             None => "Sound: automatic".to_owned(),
         };
@@ -477,7 +635,7 @@ impl App {
                 Some(t) => {
                     let choice = SoundTrack {
                         pid: t.pid,
-                        language: t.language,
+                        language: t.language.clone(),
                     };
                     config.channel_sound.insert(reference.clone(), choice);
                 }
@@ -504,7 +662,11 @@ impl App {
     fn show_settings(&self) {
         let config = self.config.borrow();
         let w = &self.window;
-        w.set_languages(ModelRc::new(VecModel::from(languages::choices())));
+        w.set_languages(ModelRc::new(VecModel::from(languages::choices(
+            "No preference",
+        ))));
+        w.set_subtitle_languages(ModelRc::new(VecModel::from(languages::choices("Off"))));
+        w.set_subtitle_language(languages::index_of(config.subtitle_language.as_ref()));
         w.set_first_language(languages::index_of(config.audio_languages.first()));
         w.set_second_language(languages::index_of(config.audio_languages.get(1)));
         w.set_free_tuner(config.free_tuner);
@@ -521,12 +683,14 @@ impl App {
         {
             let mut config = self.config.borrow_mut();
             config.audio_languages = chosen;
+            config.subtitle_language = languages::code_at(w.get_subtitle_language());
             config.free_tuner = w.get_free_tuner();
             config.stretch = w.get_stretch();
             config.save();
         }
         if let (Some(viewer), Some(reference)) = (self.control.viewer(), self.playing_reference()) {
             viewer.set_sound(self.sound_choice(&reference));
+            viewer.set_subtitle(self.subtitle_choice(&reference));
         }
     }
 
@@ -593,6 +757,17 @@ fn sound_format(codec: Codec) -> &'static str {
     }
 }
 
+fn subtitle_format(codec: Codec, service: &subtitle::Service) -> String {
+    let mut text = match codec {
+        Codec::Teletext => format!("Teletext page {:x}", service.page),
+        _ => "DVB".to_owned(),
+    };
+    if service.hard_of_hearing {
+        text += ", for the hard of hearing";
+    }
+    text
+}
+
 fn wrap(index: usize, step: isize, count: usize) -> usize {
     (index as isize + step).rem_euclid(count as isize) as usize
 }
@@ -651,7 +826,11 @@ fn attach_video(app: &Rc<App>) -> Result<(), slint::SetRenderingNotifierError> {
                     slint::GraphicsAPI::WGPU30 { device, queue, .. },
                 ) => surface = Some(VideoSurface::new(device, queue)),
                 (slint::RenderingState::BeforeRendering, _) => {
-                    let picture = app.control.viewer().and_then(|v| v.picture(Instant::now()));
+                    let viewer = app.control.viewer();
+                    let picture = viewer.as_ref().and_then(|v| v.picture(Instant::now()));
+                    if let Some(content) = viewer.and_then(|v| v.subtitle()) {
+                        app.show_subtitle(content.as_deref());
+                    }
                     if let (Some(surface), Some(picture)) = (&mut surface, picture) {
                         if let Some(image) = surface.draw(&picture) {
                             app.window.set_video(image);
@@ -741,7 +920,7 @@ fn start_self_test(timer: &Timer, app: &Rc<App>, folder: std::path::PathBuf) {
         match step.get() {
             1 => app.open_sound(),
             2 => {
-                app.choose_sound(2);
+                app.choose_menu(2);
                 app.window.set_panel(true);
             }
             3 => {
@@ -787,7 +966,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         events: RefCell::default(),
         playing: Cell::new(None),
         results: RefCell::default(),
-        sound_tracks: RefCell::default(),
+        menu: RefCell::new(Menu::Sound(Vec::new())),
         banner_until: Cell::new(None),
         notice: RefCell::default(),
     });
@@ -842,9 +1021,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let with = with.clone();
         move || with(&|app| app.open_sound())
     });
-    w.on_choose_sound({
+    w.on_open_subtitles({
         let with = with.clone();
-        move |index| with(&|app| app.choose_sound(index))
+        move || with(&|app| app.open_subtitles())
+    });
+    w.on_choose_menu({
+        let with = with.clone();
+        move |index| with(&|app| app.choose_menu(index))
     });
     w.on_settings_changed({
         let with = with.clone();

@@ -21,10 +21,27 @@ export struct GuideRow {
     summary: string,
 }
 
-export struct SoundRow {
+export struct MenuRow {
     name: string,
     detail: string,
     playing: bool,
+}
+
+export struct SubtitleSpan {
+    text: string,
+    colour: color,
+}
+
+export struct SubtitleLine {
+    spans: [SubtitleSpan],
+}
+
+// Parts of the picture's width and height.
+export struct SubtitlePlace {
+    left: float,
+    top: float,
+    across: float,
+    down: float,
 }
 
 global Theme {
@@ -66,6 +83,10 @@ export component MainWindow inherits Window {
     out property <bool> narrow: aspect < 1.5;
     in-out property <bool> stretch;
     property <float> shown-aspect: narrow && stretch ? 16 / 9 : aspect;
+    in property <image> subtitle-picture;
+    in property <SubtitlePlace> subtitle-place;
+    in property <[SubtitleLine]> subtitle-lines;
+    in property <bool> subtitle-top;
     callback toggle-stretch();
     in property <bool> connected;
     in property <bool> connecting;
@@ -93,6 +114,8 @@ export component MainWindow inherits Window {
     in property <[string]> languages;
     in-out property <int> first-language;
     in-out property <int> second-language;
+    in property <[string]> subtitle-languages;
+    in-out property <int> subtitle-language;
     in-out property <bool> free-tuner;
     in-out property <bool> settings-open;
     callback settings-changed();
@@ -102,10 +125,12 @@ export component MainWindow inherits Window {
     callback zap(int);
     callback change-bouquet(int);
     callback open-guide(int);
-    in property <[SoundRow]> sounds;
-    in-out property <int> sound-selected;
-    in-out property <bool> sound-open;
+    in property <[MenuRow]> menu;
+    in property <string> menu-title;
+    in-out property <int> menu-selected;
+    in-out property <bool> menu-open;
     callback open-sound();
+    callback open-subtitles();
     // A negative index means the channel being watched.
     callback toggle-favourite(int);
     in property <[ResultRow]> results;
@@ -113,7 +138,7 @@ export component MainWindow inherits Window {
     in-out property <bool> search-open;
     callback search(string);
     callback choose-result(int);
-    callback choose-sound(int);
+    callback choose-menu(int);
     callback change-volume(float);
 
     public function focus-keys() {
@@ -121,7 +146,7 @@ export component MainWindow inherits Window {
     }
 
     function open-search() {
-        root.sound-open = false;
+        root.menu-open = false;
         root.settings-open = false;
         root.search("");
         root.search-open = true;
@@ -142,7 +167,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    Image {
+    screen := Image {
         width: min(root.width, root.height * root.shown-aspect);
         height: self.width / root.shown-aspect;
         x: (root.width - self.width) / 2;
@@ -151,14 +176,45 @@ export component MainWindow inherits Window {
         image-fit: fill;
     }
 
+    if root.subtitle-picture.width > 0: Image {
+        x: screen.x + screen.width * root.subtitle-place.left;
+        y: screen.y + screen.height * root.subtitle-place.top;
+        width: screen.width * root.subtitle-place.across;
+        height: screen.height * root.subtitle-place.down;
+        source: root.subtitle-picture;
+        image-fit: fill;
+    }
+
+    if root.subtitle-lines.length > 0: VerticalLayout {
+        x: screen.x;
+        width: screen.width;
+        y: root.subtitle-top ? screen.y + screen.height * 0.06 : screen.y + screen.height * 0.94 - self.height;
+        height: self.preferred-height;
+        for line in root.subtitle-lines: HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                background: #000000b8;
+                HorizontalLayout {
+                    padding-left: screen.height * 0.012;
+                    padding-right: screen.height * 0.012;
+                    for span in line.spans: Text {
+                        text: span.text;
+                        color: span.colour;
+                        font-size: screen.height * 0.05;
+                    }
+                }
+            }
+        }
+    }
+
     keys := FocusScope {
         TouchArea {
             clicked => {
                 keys.focus();
-                if root.settings-open || root.sound-open || root.search-open {
+                if root.settings-open || root.menu-open || root.search-open {
                     root.search-open = false;
                     root.settings-open = false;
-                    root.sound-open = false;
+                    root.menu-open = false;
                 } else {
                     root.guide-open = false;
                     root.panel = !root.panel;
@@ -172,15 +228,15 @@ export component MainWindow inherits Window {
             if !root.connected {
                 return reject;
             }
-            if root.sound-open {
+            if root.menu-open {
                 if event.text == Key.UpArrow {
-                    root.sound-selected = max(0, root.sound-selected - 1);
+                    root.menu-selected = max(0, root.menu-selected - 1);
                 } else if event.text == Key.DownArrow {
-                    root.sound-selected = min(root.sounds.length - 1, root.sound-selected + 1);
+                    root.menu-selected = min(root.menu.length - 1, root.menu-selected + 1);
                 } else if event.text == Key.Return {
-                    root.choose-sound(root.sound-selected);
-                } else if event.text == Key.Escape || event.text == Key.Backspace || event.text == Key.Back || event.text == "a" {
-                    root.sound-open = false;
+                    root.choose-menu(root.menu-selected);
+                } else if event.text == Key.Escape || event.text == Key.Backspace || event.text == Key.Back || event.text == "a" || event.text == "t" {
+                    root.menu-open = false;
                 }
                 return accept;
             }
@@ -200,6 +256,8 @@ export component MainWindow inherits Window {
                 root.full-screen = !root.full-screen;
             } else if event.text == "a" {
                 root.open-sound();
+            } else if event.text == "t" {
+                root.open-subtitles();
             } else if event.text == "w" {
                 root.toggle-stretch();
             } else if event.text == "+" || event.text == "=" {
@@ -354,6 +412,8 @@ export component MainWindow inherits Window {
                 Rectangle { width: 6px; }
                 Button { text: "Sound"; clicked => { root.open-sound(); keys.focus(); } }
                 Rectangle { width: 6px; }
+                Button { text: "Subtitles"; clicked => { root.open-subtitles(); keys.focus(); } }
+                Rectangle { width: 6px; }
                 Button { text: "Settings"; clicked => { root.settings-open = true; } }
             }
         }
@@ -470,9 +530,9 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.connected && root.sound-open: Rectangle {
+    if root.connected && root.menu-open: Rectangle {
         width: min(root.width - 40px, 420px);
-        height: min(root.height - 40px, 68px + root.sounds.length * Theme.row);
+        height: min(root.height - 40px, 68px + root.menu.length * Theme.row);
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         border-radius: 10px;
@@ -481,20 +541,20 @@ export component MainWindow inherits Window {
         VerticalLayout {
             padding: 12px;
             spacing: 8px;
-            Label { text: "Sound on " + root.playing-name; font-size: 18px; font-weight: 700; height: 36px; }
+            Label { text: root.menu-title; font-size: 18px; font-weight: 700; height: 36px; }
             ListView {
                 vertical-stretch: 1;
-                for sound[index] in root.sounds: Row {
-                    selected: index == root.sound-selected;
-                    clicked => { root.choose-sound(index); keys.focus(); }
+                for entry[index] in root.menu: Row {
+                    selected: index == root.menu-selected;
+                    clicked => { root.choose-menu(index); keys.focus(); }
                     HorizontalLayout {
                         padding: 10px;
                         VerticalLayout {
                             horizontal-stretch: 1;
-                            Label { text: sound.name; font-size: 16px; font-weight: 600; }
-                            Label { text: sound.detail; font-size: 13px; color: index == root.sound-selected ? Theme.text : Theme.dim; }
+                            Label { text: entry.name; font-size: 16px; font-weight: 600; }
+                            Label { text: entry.detail; font-size: 13px; color: index == root.menu-selected ? Theme.text : Theme.dim; }
                         }
-                        Label { text: sound.playing ? "Playing" : ""; font-size: 13px; }
+                        Label { text: entry.playing ? "On" : ""; font-size: 13px; }
                     }
                 }
             }
@@ -533,6 +593,12 @@ export component MainWindow inherits Window {
                 ComboBox {
                     model: root.languages;
                     current-index <=> root.second-language;
+                    selected => { root.settings-changed(); }
+                }
+                Label { text: "Subtitles"; font-size: 15px; }
+                ComboBox {
+                    model: root.subtitle-languages;
+                    current-index <=> root.subtitle-language;
                     selected => { root.settings-changed(); }
                 }
                 Rectangle { height: 4px; }

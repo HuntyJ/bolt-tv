@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::AudioDecoder;
 use crate::output::AudioQueue;
+use crate::subtitle::{self, Content};
 use crate::ts::{Codec, Demuxer, Event, Pes, Track};
 use crate::video::{self, Frame};
 
@@ -76,6 +77,8 @@ struct Shared {
     status: Mutex<Status>,
     tracks: Mutex<Vec<Track>>,
     sound: Mutex<SoundChoice>,
+    subtitle: Mutex<subtitle::Choice>,
+    subtitles: Mutex<subtitle::Screen>,
     /// Sound track being decoded, or 0 for none.
     audio_playing: AtomicU32,
     frames: Mutex<Frames>,
@@ -93,6 +96,8 @@ struct Frames {
     current: Option<Picture>,
     /// Own clock for channels without sound.
     epoch: Option<(i64, Instant)>,
+    /// The time in the broadcast when a picture was last asked for.
+    clock: Option<i64>,
     late: u32,
     stats: Stats,
 }
@@ -118,7 +123,12 @@ pub struct Viewer {
 }
 
 impl Player {
-    pub fn start(open: OpenFn, audio: Option<Arc<AudioQueue>>, sound: SoundChoice) -> Self {
+    pub fn start(
+        open: OpenFn,
+        audio: Option<Arc<AudioQueue>>,
+        sound: SoundChoice,
+        subtitle: subtitle::Choice,
+    ) -> Self {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             interrupt: Mutex::new(None),
@@ -126,6 +136,8 @@ impl Player {
             tracks: Mutex::default(),
             audio_playing: AtomicU32::new(0),
             sound: Mutex::new(sound),
+            subtitle: Mutex::new(subtitle),
+            subtitles: Mutex::default(),
             frames: Mutex::default(),
             room: Condvar::new(),
             errors: AtomicU64::new(0),
@@ -187,6 +199,18 @@ impl Viewer {
         *lock(&self.shared.sound) = choice;
     }
 
+    /// Switches subtitles, or turns them off.
+    pub fn set_subtitle(&self, choice: subtitle::Choice) {
+        *lock(&self.shared.subtitle) = choice;
+    }
+
+    /// The subtitle to put on screen, if that changed since the last call. It
+    /// keeps the time of the last picture asked for.
+    pub fn subtitle(&self) -> Option<Option<Arc<Content>>> {
+        let clock = lock(&self.shared.frames).clock?;
+        lock(&self.shared.subtitles).change(clock)
+    }
+
     /// The sound track being played.
     pub fn audio_track(&self) -> Option<u16> {
         match self.shared.audio_playing.load(Ordering::SeqCst) {
@@ -212,6 +236,7 @@ impl Viewer {
             None if self.shared.silent.load(Ordering::Relaxed) => f.own_clock(now),
             None => None,
         };
+        f.clock = clock;
         let Some(clock) = clock else {
             // Sound is still buffering: show the first picture straight away.
             if f.current.is_some() {
@@ -356,6 +381,16 @@ impl Timeline {
         self.tracks.insert(pid, position);
         position.time
     }
+
+    /// Where a subtitle belongs. Subtitles must not count as a track: their
+    /// long pauses would look like restarts. Without a sensible timestamp they
+    /// belong to the newest picture or sound.
+    fn subtitle(&self, raw: Option<u64>) -> Option<i64> {
+        let (base_raw, base_time) = self.base?;
+        let ahead = raw.map_or(0, |raw| difference(raw as i64, base_raw));
+        let sensible = ahead.abs() < 10 * SECOND;
+        Some(base_time + if sensible { ahead } else { 0 })
+    }
 }
 
 /// `a - b` for timestamps that wrap at 33 bits.
@@ -463,6 +498,7 @@ fn play_stream(
         frames.ready.clear();
         frames.epoch = None;
         shared.waiting.store(0, Ordering::SeqCst);
+        lock(&shared.subtitles).follow(0);
     }
     std::thread::scope(|scope| {
         scope.spawn(|| video_loop(receive, shared, audio));
@@ -492,6 +528,7 @@ struct Session<'a> {
     video_track: Option<Track>,
     audio_track: Option<u16>,
     decoder: Option<AudioDecoder>,
+    subtitles: Vec<(subtitle::Id, subtitle::Decoder)>,
     /// Pictures received since the last sound.
     soundless: u32,
 }
@@ -507,6 +544,7 @@ impl<'a> Session<'a> {
             video_track: None,
             audio_track: None,
             decoder: None,
+            subtitles: Vec::new(),
             soundless: 0,
         }
     }
@@ -531,6 +569,7 @@ impl<'a> Session<'a> {
     fn set_tracks(&mut self, tracks: Vec<Track>) {
         self.video_track = tracks.iter().find(|t| t.codec.is_video()).cloned();
         self.audio_track = None;
+        self.subtitles.clear();
         self.soundless = 0;
         let has_audio = tracks.iter().any(|t| t.codec.is_audio());
         self.shared
@@ -566,12 +605,21 @@ impl<'a> Session<'a> {
             }
             return;
         }
+        self.choose_subtitles();
+        if let Some(time) = self.timeline.subtitle(pes.pts) {
+            for (index, (id, decoder)) in self.subtitles.iter_mut().enumerate() {
+                if id.pid == pes.pid {
+                    let mut cues = Vec::new();
+                    decoder.decode(&pes.data, time, &mut cues);
+                    let mut screen = lock(&self.shared.subtitles);
+                    cues.into_iter().for_each(|cue| screen.push(index, cue));
+                }
+            }
+        }
         self.choose_audio();
         if self.audio_track == Some(pes.pid)
             && let (Some(decoder), Some(audio)) = (&mut self.decoder, self.audio)
         {
-            // Subtitles must stay out of the timeline: their long pauses would
-            // look like restarts.
             let pts = pes.pts.map(|pts| self.timeline.place(pes.pid, pts));
             let mut out = Vec::new();
             decoder.decode(&pes.data, pts, &mut out);
@@ -583,6 +631,20 @@ impl<'a> Session<'a> {
                 self.shared.silent.store(false, Ordering::SeqCst);
             }
         }
+    }
+
+    /// Follows the choice, which can change at any time.
+    fn choose_subtitles(&mut self) {
+        let tracks = self.demuxer.tracks();
+        let wanted = subtitle::pick(tracks, &lock(&self.shared.subtitle));
+        if self.subtitles.iter().map(|(id, _)| id).eq(&wanted) {
+            return;
+        }
+        lock(&self.shared.subtitles).follow(wanted.len());
+        self.subtitles = wanted
+            .into_iter()
+            .filter_map(|id| Some((id.clone(), subtitle::Decoder::new(tracks, &id)?)))
+            .collect();
     }
 
     fn choose_audio(&mut self) {
@@ -695,6 +757,8 @@ mod tests {
                 tracks: Mutex::default(),
                 audio_playing: AtomicU32::new(0),
                 sound: Mutex::default(),
+                subtitle: Mutex::default(),
+                subtitles: Mutex::default(),
                 frames: Mutex::new(Frames {
                     ready: frames.into(),
                     ..Frames::default()
@@ -771,11 +835,13 @@ mod tests {
                 pid: 1,
                 codec: Codec::Mpeg2Video,
                 language: None,
+                services: Vec::new(),
             },
             Track {
                 pid: 2,
                 codec: Codec::Mp2,
                 language: None,
+                services: Vec::new(),
             },
         ]);
         for n in 0..u64::from(SOUNDLESS_UNITS) {
@@ -827,11 +893,27 @@ mod tests {
     }
 
     #[test]
+    fn subtitles_follow_the_picture() {
+        let mut t = Timeline::default();
+        assert_eq!(t.subtitle(Some(500)), None);
+        t.place(1, 900_000);
+        assert_eq!(t.subtitle(Some(990_000)), Some(990_000));
+        assert_eq!(t.subtitle(Some(810_000)), Some(810_000));
+        // Missing, or nowhere near.
+        assert_eq!(t.subtitle(None), Some(900_000));
+        assert_eq!(t.subtitle(Some(5_000_000)), Some(900_000));
+        // They move to the new time base along with the picture.
+        let picture = t.place(1, 100_000);
+        assert_eq!(t.subtitle(Some(145_000)), Some(picture + 45_000));
+    }
+
+    #[test]
     fn picks_sound_by_language() {
         let track = |pid, codec, language: Option<&str>| Track {
             pid,
             codec,
             language: language.map(Into::into),
+            services: Vec::new(),
         };
         let tracks = [
             track(1, Codec::H264, None),
@@ -865,6 +947,7 @@ mod tests {
             Box::new(|_| Err("no signal".into())),
             None,
             SoundChoice::default(),
+            subtitle::Choice::Off,
         );
         let viewer = player.viewer();
         std::thread::sleep(ms(50));
@@ -894,6 +977,7 @@ mod tests {
             }),
             None,
             SoundChoice::default(),
+            subtitle::Choice::Off,
         );
         std::thread::sleep(ms(50));
         let t = Instant::now();

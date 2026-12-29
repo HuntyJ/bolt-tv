@@ -10,11 +10,13 @@ use std::thread::JoinHandle;
 use bolt_enigma2::{Client, Stopper};
 use bolt_media::output::AudioQueue;
 use bolt_media::player::{Player, SoundChoice, Viewer};
+use bolt_media::subtitle;
 
 struct Tune {
     client: Client,
     channel: String,
     sound: SoundChoice,
+    subtitle: subtitle::Choice,
 }
 
 pub struct Control {
@@ -47,13 +49,20 @@ impl Control {
         self.free_tuner.store(allowed, Ordering::SeqCst);
     }
 
-    pub fn tune(&self, client: Client, channel: String, sound: SoundChoice) {
+    pub fn tune(
+        &self,
+        client: Client,
+        channel: String,
+        sound: SoundChoice,
+        subtitle: subtitle::Choice,
+    ) {
         if let Some(send) = &self.send {
             // Fails only if the thread panicked, which it will have reported.
             let _ = send.send(Tune {
                 client,
                 channel,
                 sound,
+                subtitle,
             });
         }
     }
@@ -93,6 +102,7 @@ fn run(
             client,
             channel,
             sound,
+            subtitle,
         } = request;
         let free_tuner = free_tuner.clone();
         let started = Player::start(
@@ -111,6 +121,7 @@ fn run(
             }),
             audio.clone(),
             sound,
+            subtitle,
         );
         *viewer.lock().unwrap_or_else(PoisonError::into_inner) = Some(started.viewer());
         player = Some(started);

@@ -51,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         Some(queue.clone()),
         SoundChoice::default(),
+        Default::default(),
     );
     let viewer = player.viewer();
     let (mut first, mut last) = (None, Instant::now());
