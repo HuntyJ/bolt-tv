@@ -13,6 +13,9 @@ export global Highlight {
     in-out property <length> top;
     in-out property <length> bottom;
     in-out property <int> moves;
+    // Counts how often the keys went to what is behind a form, which happens
+    // after its last control.
+    in-out property <int> strays;
     public function at(top: length, height: length) {
         self.top = top;
         self.bottom = top + height;
@@ -484,6 +487,14 @@ export component TypePage inherits Rectangle {
 // A page of controls. The arrow keys move between them, for remote controls.
 export component Form inherits FocusScope {
     callback move-focus(bool);
+    property <int> strays: Highlight.strays;
+    changed strays => { self.focus(); }
+    // A remote control needs something to be highlighted.
+    focus-gained(reason) => {
+        if Remote.present {
+            root.move-focus(true);
+        }
+    }
     // Taken before the controls, some of which would change their value.
     capture-key-pressed(event) => {
         if event.text == Key.UpArrow || event.text == Key.DownArrow {

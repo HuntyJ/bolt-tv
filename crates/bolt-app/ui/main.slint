@@ -1,6 +1,6 @@
 import { LineEdit, ListView, Palette } from "std-widgets.slint";
 import { Label, Row, Theme } from "theme.slint";
-import { Choice, Field, Form, Keyboard, Page, PickPage, Push, Remote, Tick, TypePage, TypedText } from "forms.slint";
+import { Highlight, Choice, Field, Form, Keyboard, Page, PickPage, Push, Remote, Tick, TypePage, TypedText } from "forms.slint";
 
 export { Remote }
 
@@ -385,6 +385,11 @@ export component MainWindow inherits Window {
     }
 
     keys := FocusScope {
+        focus-gained(reason) => {
+            if root.form-open {
+                Highlight.strays += 1;
+            }
+        }
         TouchArea {
             clicked => {
                 keys.focus();
@@ -1054,6 +1059,12 @@ export component MainWindow inherits Window {
             property <bool> waiting: root.connecting;
             changed page-shown => { self.focus(); }
             changed waiting => { self.focus(); }
+            property <bool> searching: root.searching;
+            changed searching => {
+                if self.searching {
+                    self.focus();
+                }
+            }
             move-focus(on) => { root.move-focus(on); }
             key-pressed(event) => {
                 if event.text == Key.LeftArrow || event.text == Key.RightArrow {
