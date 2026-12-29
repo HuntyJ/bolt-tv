@@ -1,4 +1,4 @@
-# Builds and tests the apps for Windows and macOS. For a version tag such as
+# Builds and tests the apps for Windows, macOS and Linux. For a version tag such as
 # v0.1.0-beta.1, also publishes them as a release.
 name: Release
 
@@ -106,9 +106,51 @@ jobs:
           name: app-macos
           path: bolt-tv-macos.zip
 
+  linux:
+    # An older system, so that the app also starts on older systems.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - name: Install what building and testing needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libfontconfig-dev \
+            xvfb mesa-vulkan-drivers libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 \
+            dbus gnome-keyring
+      - name: Build
+        run: cargo build --release --locked -p bolt-app
+      - name: Test
+        run: cargo test --release --locked --workspace
+      - name: Test the password store
+        run: |
+          dbus-run-session -- bash -c '
+            echo -n test | gnome-keyring-daemon --unlock --components=secrets
+            cargo test --release --locked -p bolt-app -- --ignored'
+      - name: Start the app
+        run: xvfb-run -a -s "-screen 0 1600x900x24" python3 .github/smoke/run.py target/release/bolt-app pictures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures-linux
+          path: pictures
+          if-no-files-found: ignore
+      - name: Package
+        run: |
+          mkdir bolt-tv
+          cp target/release/bolt-app bolt-tv/bolt-tv
+          cp LICENSE README.md bolt-tv/
+          python3 .github/licences.py x86_64-unknown-linux-gnu > bolt-tv/THIRD-PARTY-LICENCES.txt
+          tar -czf bolt-tv-linux-x64.tar.gz bolt-tv
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-linux
+          path: bolt-tv-linux-x64.tar.gz
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, macos]
+    needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -123,7 +165,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          (cd apps && sha256sum *.zip > SHA256SUMS.txt)
+          (cd apps && sha256sum *.zip *.tar.gz > SHA256SUMS.txt)
           cat > notes.md <<'END'
           An early test version. You need an Enigma2 receiver with OpenWebif on your home network.
 
@@ -131,7 +173,9 @@ jobs:
 
           **macOS** (11 or later, Apple and Intel processors): download `bolt-tv-macos.zip`, extract it and open **Bolt TV**. The app is not signed by a registered developer, so macOS blocks it the first time. Allow it in System Settings under **Privacy & Security**.
 
-          Both have been tested only by automatic checks so far, not with a real receiver.
+          **Linux** (64-bit Intel and AMD): download `bolt-tv-linux-x64.tar.gz`, extract it and start `bolt-tv`. It needs glibc 2.35 or later, ALSA, Fontconfig and a graphics driver with Vulkan.
+
+          The Windows and macOS versions have been tested only by automatic checks so far, not with a real receiver.
           END
           gh release create "$GITHUB_REF_NAME" apps/* --verify-tag --prerelease \
             --title "Bolt TV ${GITHUB_REF_NAME#v}" --notes-file notes.md

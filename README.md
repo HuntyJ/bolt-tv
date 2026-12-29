@@ -31,7 +31,7 @@ What does not work yet:
 
 ## Installing
 
-Download the app for Windows or macOS from the [releases](https://github.com/HuntyJ/bolt-tv/releases). It is not signed, so the system warns you the first time you start it. The notes of each release say how to allow it. On Linux, build it yourself for now.
+Download the app for Windows, macOS or Linux from the [releases](https://github.com/HuntyJ/bolt-tv/releases). It is not signed, so Windows and macOS warn you the first time you start it. The notes of each release say how to allow it.
 
 ## Building
 
