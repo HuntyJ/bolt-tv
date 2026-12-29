@@ -25,6 +25,9 @@ const RETRY_DELAY: Duration = Duration::from_millis(1500);
 /// Encrypted packets without a picture before the channel counts as encrypted.
 const ENCRYPTED_PACKETS: u64 = 500;
 const UNREADABLE_UNITS: u64 = 40;
+/// Pictures received without any sound before the picture carries on alone: two
+/// to four seconds. Some channels list a sound track but send nothing usable.
+const SOUNDLESS_UNITS: u32 = 100;
 /// Waiting pictures this late are dropped, so that a hidden window, which draws
 /// nothing, does not hold up decoding.
 const STALE: i64 = SECOND / 2;
@@ -485,6 +488,8 @@ struct Session<'a> {
     video_track: Option<Track>,
     audio_track: Option<u16>,
     decoder: Option<AudioDecoder>,
+    /// Pictures received since the last sound.
+    soundless: u32,
 }
 
 impl<'a> Session<'a> {
@@ -498,6 +503,7 @@ impl<'a> Session<'a> {
             video_track: None,
             audio_track: None,
             decoder: None,
+            soundless: 0,
         }
     }
 
@@ -521,6 +527,7 @@ impl<'a> Session<'a> {
     fn set_tracks(&mut self, tracks: Vec<Track>) {
         self.video_track = tracks.iter().find(|t| t.codec.is_video()).cloned();
         self.audio_track = None;
+        self.soundless = 0;
         let has_audio = tracks.iter().any(|t| t.codec.is_audio());
         self.shared
             .silent
@@ -544,6 +551,10 @@ impl<'a> Session<'a> {
                 data: pes.data,
                 pts,
             });
+            self.soundless = self.soundless.saturating_add(1);
+            if self.soundless == SOUNDLESS_UNITS {
+                self.shared.silent.store(true, Ordering::SeqCst);
+            }
             return;
         }
         self.choose_audio();
@@ -557,6 +568,10 @@ impl<'a> Session<'a> {
             decoder.decode(&pes.data, pts, &mut out);
             for pcm in &out {
                 audio.push(pcm);
+            }
+            if !out.is_empty() {
+                self.soundless = 0;
+                self.shared.silent.store(false, Ordering::SeqCst);
             }
         }
     }
@@ -641,6 +656,8 @@ mod tests {
             planes: [vec![0; 4], vec![0], vec![0]],
             bit_depth: 8,
             interlaced,
+            lower_first: false,
+            aspect: None,
             pts: Some(pts),
         })
     }
@@ -716,6 +733,36 @@ mod tests {
         let t = Instant::now();
         assert_eq!(shown(&v, t), Some((0, false)));
         assert_eq!(shown(&v, t + ms(20)), Some((900_000_000, false)));
+    }
+
+    #[test]
+    fn picture_carries_on_when_no_sound_arrives() {
+        let audio = Arc::new(queue());
+        let v = viewer(Some(audio.clone()), Vec::new());
+        let (send, _receive) = sync_channel(1);
+        let mut session = Session::new(&v.shared, Some(&audio), send);
+        session.set_tracks(vec![
+            Track {
+                pid: 1,
+                codec: Codec::Mpeg2Video,
+                language: None,
+            },
+            Track {
+                pid: 2,
+                codec: Codec::Mp2,
+                language: None,
+            },
+        ]);
+        for n in 0..u64::from(SOUNDLESS_UNITS) {
+            assert!(!v.shared.silent.load(Ordering::SeqCst));
+            session.unit(Pes {
+                pid: 1,
+                pts: Some(n * 3600),
+                data: Vec::new(),
+                damaged: false,
+            });
+        }
+        assert!(v.shared.silent.load(Ordering::SeqCst));
     }
 
     #[test]

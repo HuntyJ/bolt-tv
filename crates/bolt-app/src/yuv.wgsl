@@ -30,9 +30,24 @@ fn value(texel: vec4<f32>) -> f32 {
     return texel.r;
 }
 
+// The outermost lines of standard definition are often partly black, left over
+// from analogue television, and would flicker as the fields alternate. This
+// gives the nearest line of the same field that holds picture.
+fn picture_line(line: i32) -> i32 {
+    let last = i32(textureDimensions(luma_plane).y) - 1;
+    if params.hd != 0u || last < 4 { return line; }
+    if line == 0 { return 2; }
+    if line == last { return last - 2; }
+    return line;
+}
+
+fn luma_line(x: i32, line: i32) -> f32 {
+    return value(textureLoad(luma_plane, vec2<i32>(x, picture_line(line)), 0));
+}
+
 fn luma(at: vec2<i32>) -> f32 {
     if params.field < 0 || (at.y & 1) == params.field {
-        return value(textureLoad(luma_plane, at, 0));
+        return luma_line(at.x, at.y);
     }
     // This line belongs to the other field, so fill it from its neighbours.
     let last = i32(textureDimensions(luma_plane).y) - 1;
@@ -40,18 +55,20 @@ fn luma(at: vec2<i32>) -> f32 {
     var below = at.y + 1;
     if above < 0 { above = below; }
     if below > last { below = above; }
-    return 0.5 * (value(textureLoad(luma_plane, vec2<i32>(at.x, above), 0))
-        + value(textureLoad(luma_plane, vec2<i32>(at.x, below), 0)));
+    return 0.5 * (luma_line(at.x, above) + luma_line(at.x, below));
 }
 
 fn chroma(plane: texture_2d<f32>, uv: vec2<f32>, line: f32) -> f32 {
+    let rows = f32(textureDimensions(plane).y);
+    // Colour lines at the edge of standard definition are affected as well.
+    let edge = select(0.0, 1.0, params.hd == 0u && rows > 8.0);
     if params.field < 0 {
-        return value(textureSampleLevel(plane, smooth_sampler, uv, 0.0));
+        let v = clamp(uv.y, (edge + 0.5) / rows, 1.0 - (edge + 0.5) / rows);
+        return value(textureSampleLevel(plane, smooth_sampler, vec2<f32>(uv.x, v), 0.0));
     }
     // Colour lines alternate between the fields too, at half the density.
-    let rows = f32(textureDimensions(plane).y);
     let field = f32(params.field);
-    let position = clamp((line - field) * 0.25 - 0.25, 0.0, rows * 0.5 - 1.0);
+    let position = clamp((line - field) * 0.25 - 0.25, edge, rows * 0.5 - 1.0 - edge);
     let first = floor(position);
     let second = min(first + 1.0, rows * 0.5 - 1.0);
     let a = textureSampleLevel(plane, smooth_sampler, vec2<f32>(uv.x, (first * 2.0 + field + 0.5) / rows), 0.0);

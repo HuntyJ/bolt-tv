@@ -534,10 +534,12 @@ fn attach_video(app: &Rc<App>) -> Result<(), slint::SetRenderingNotifierError> {
                 ) => surface = Some(VideoSurface::new(device, queue)),
                 (slint::RenderingState::BeforeRendering, _) => {
                     let picture = app.control.viewer().and_then(|v| v.picture(Instant::now()));
-                    if let (Some(surface), Some(picture)) = (&mut surface, picture)
-                        && let Some(image) = surface.draw(&picture)
-                    {
-                        app.window.set_video(image);
+                    if let (Some(surface), Some(picture)) = (&mut surface, picture) {
+                        if let Some(image) = surface.draw(&picture) {
+                            app.window.set_video(image);
+                        }
+                        let aspect = picture.frame.aspect.unwrap_or(16.0 / 9.0);
+                        app.window.set_aspect(aspect.clamp(1.0, 3.0));
                     }
                 }
                 (slint::RenderingState::AfterRendering, _) => {

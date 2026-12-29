@@ -16,6 +16,10 @@ pub struct Frame {
     pub planes: [Vec<u8>; 3],
     pub bit_depth: u8,
     pub interlaced: bool,
+    /// For interlaced video: the lower field comes first.
+    pub lower_first: bool,
+    /// Width over height as it should be shown, when the stream says so.
+    pub aspect: Option<f32>,
     /// 90 kHz ticks.
     pub pts: Option<i64>,
 }
@@ -34,6 +38,7 @@ pub fn decoder(codec: Codec) -> Option<Box<dyn VideoDecoder>> {
     match codec {
         Codec::H264 => Some(Box::new(H264::new(threads))),
         Codec::Hevc => Some(Box::new(Hevc::new(threads))),
+        Codec::Mpeg2Video => Some(Box::new(Mpeg2::default())),
         _ => None,
     }
 }
@@ -202,6 +207,8 @@ impl H264 {
                     planes: [f.y, f.u, f.v],
                     bit_depth: f.bit_depth,
                     interlaced: self.interlaced,
+                    lower_first: false,
+                    aspect: None,
                     pts,
                 });
             }
@@ -299,6 +306,8 @@ impl Hevc {
                 planes: [f.y, f.u, f.v].map(plane_bytes),
                 bit_depth: f.bit_depth,
                 interlaced: false,
+                lower_first: false,
+                aspect: None,
                 pts,
             });
         }
@@ -355,6 +364,83 @@ impl VideoDecoder for Hevc {
 
     fn errors(&self) -> u64 {
         self.errors
+    }
+}
+
+#[derive(Default)]
+struct Mpeg2 {
+    decoder: filmcraft_mpeg2v::Decoder,
+    start: Start,
+    /// When the next frame is due if the stream does not say.
+    next: Option<i64>,
+    errors: u64,
+}
+
+impl Mpeg2 {
+    /// Stands for a missing timestamp, as the decoder carries a plain number.
+    const NONE: i64 = i64::MIN;
+
+    /// The timestamp of a frame. Broadcasters may leave timestamps out, and a
+    /// second picture in one unit repeats the first one's.
+    fn time(&mut self, pts: i64, rate: Option<(u32, u32)>, extra_field: bool) -> Option<i64> {
+        let pts = match self.next {
+            Some(next) if pts < next - Self::EARLY => next,
+            _ if pts == Self::NONE => return None,
+            _ => pts,
+        };
+        let (frames, seconds) = rate.filter(|r| r.0 > 0).unwrap_or((25, 1));
+        let field = 45_000 * i64::from(seconds) / i64::from(frames);
+        self.next = Some(pts + field * if extra_field { 3 } else { 2 });
+        Some(pts)
+    }
+
+    /// Timestamps may come this much before they are due through rounding.
+    const EARLY: i64 = 900;
+
+    fn emit(&mut self, pictures: Vec<filmcraft_mpeg2v::Picture>, out: &mut Vec<Frame>) {
+        for p in pictures {
+            let pts = self.time(p.pts, p.info.frame_rate, p.repeat_first_field);
+            if p.chroma != filmcraft_mpeg2v::ChromaFormat::Yuv420 || !self.start.shows(pts) {
+                continue;
+            }
+            let aspect = p.info.dar.unwrap_or((
+                p.width.saturating_mul(p.info.sar.0),
+                p.height.saturating_mul(p.info.sar.1),
+            ));
+            out.push(Frame {
+                width: p.width,
+                height: p.height,
+                bit_depth: 8,
+                interlaced: !p.progressive_frame,
+                lower_first: !p.progressive_frame && !p.top_field_first,
+                aspect: (aspect.0 > 0 && aspect.1 > 0).then_some(aspect.0 as f32 / aspect.1 as f32),
+                pts,
+                planes: [p.y, p.cb, p.cr],
+            });
+        }
+    }
+}
+
+impl VideoDecoder for Mpeg2 {
+    fn decode(&mut self, data: &[u8], pts: Option<i64>, out: &mut Vec<Frame>) {
+        // Broadcasters repeat the sequence header before each key picture.
+        let key = data.windows(4).any(|w| w == [0, 0, 1, 0xb3]);
+        if !self.start.accept(key, pts) {
+            return;
+        }
+        match self.decoder.decode(data, pts.unwrap_or(Self::NONE)) {
+            Ok(pictures) => self.emit(pictures, out),
+            Err(_) => self.errors += 1,
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<Frame>) {
+        let pictures = self.decoder.flush();
+        self.emit(pictures, out);
+    }
+
+    fn errors(&self) -> u64 {
+        self.errors + self.decoder.errors() as u64
     }
 }
 
@@ -475,6 +561,20 @@ mod tests {
         );
         // 720p50 frames are as close together as fields.
         assert_eq!(seconds(false, &[3600, 5400]), [false, false]);
+    }
+
+    #[test]
+    fn mpeg2_fills_in_missing_and_repeated_timestamps() {
+        let mut d = Mpeg2::default();
+        let rate = Some((25, 1));
+        assert_eq!(d.time(Mpeg2::NONE, rate, false), None);
+        assert_eq!(d.time(1000, rate, false), Some(1000));
+        assert_eq!(d.time(Mpeg2::NONE, rate, false), Some(4600));
+        assert_eq!(d.time(4600, rate, false), Some(8200));
+        // Slightly early is only rounding, and later is a gap.
+        assert_eq!(d.time(11_799, rate, true), Some(11_799));
+        assert_eq!(d.time(Mpeg2::NONE, rate, false), Some(17_199));
+        assert_eq!(d.time(90_000, rate, false), Some(90_000));
     }
 
     #[test]

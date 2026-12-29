@@ -11,14 +11,13 @@ Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma 
 What works:
 
 - All the receiver's bouquets and channels, with the programme guide
-- H.264 video, including interlaced channels
+- MPEG-2 (standard definition) and H.264 video, including interlaced channels
 - MPEG, AAC and Dolby Digital sound
 - Preferred sound languages, plus a separate choice for each channel
 - Freeing the receiver's tuner when the television is using it
 
 What does not work yet:
 
-- MPEG-2 video, which many standard-definition channels use
 - Subtitles and teletext
 - HDR, and UHD (H.265) channels are untested
 - Channels the receiver sends still encrypted. Bolt TV does not decrypt anything.

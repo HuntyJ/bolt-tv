@@ -103,7 +103,7 @@ impl VideoSurface {
         }
         let field: i32 = match (frame.interlaced, picture.second_field) {
             (false, _) => -1,
-            (true, second) => second.into(),
+            (true, second) => (second != frame.lower_first).into(),
         };
         let params = [
             field.to_ne_bytes(),
@@ -237,6 +237,8 @@ mod tests {
             planes: [vec![0; 16], vec![0; 4], vec![0; 4]],
             bit_depth: 8,
             interlaced: false,
+            lower_first: false,
+            aspect: None,
             pts: None,
         };
         assert!(is_drawable(&frame, 8192));

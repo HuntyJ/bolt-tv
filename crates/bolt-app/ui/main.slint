@@ -53,6 +53,8 @@ export component MainWindow inherits Window {
     background: black;
 
     in property <image> video;
+    // Shape of the picture, which its pixel dimensions do not give.
+    in property <float> aspect: 16 / 9;
     in property <bool> connected;
     in property <bool> connecting;
     in-out property <string> address;
@@ -114,10 +116,9 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Broadcast pictures are 16:9 whatever their pixel dimensions are.
     Image {
-        width: min(root.width, root.height * 16 / 9);
-        height: self.width * 9 / 16;
+        width: min(root.width, root.height * root.aspect);
+        height: self.width / root.aspect;
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         source: root.video;
