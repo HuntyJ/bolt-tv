@@ -30,7 +30,7 @@ const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("could not reach the receiver: {0}")]
+    #[error("{}", http_problem(.0))]
     Http(ureq::Error),
     #[error("the receiver wants a user name and password")]
     Password {
@@ -41,7 +41,7 @@ pub enum Error {
     NotReceiver,
     #[error("the receiver does not offer streams on port {0}")]
     NoStreams(u16),
-    #[error("could not reach the receiver: {0}")]
+    #[error("{}", io_problem(.0))]
     Io(#[from] std::io::Error),
     #[error("the receiver refused the stream: {0}")]
     Refused(String),
@@ -64,6 +64,35 @@ impl From<ureq::Error> for Error {
             ureq::Error::StatusCode(404) | ureq::Error::Json(_) => Self::NotReceiver,
             error => Self::Http(error),
         }
+    }
+}
+
+const NO_ANSWER: &str = "the receiver is not answering. It may be off or restarting";
+
+/// Says in plain words what went wrong. Only rare problems keep their
+/// technical description, which then helps to find the cause.
+fn http_problem(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::Io(e) => io_problem(e),
+        ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed => NO_ANSWER.into(),
+        ureq::Error::HostNotFound => "there is no device with this name on the network".into(),
+        ureq::Error::StatusCode(code) => format!("the receiver reported a problem (code {code})"),
+        e => format!("could not reach the receiver: {e}"),
+    }
+}
+
+fn io_problem(error: &std::io::Error) -> String {
+    use std::io::ErrorKind as Kind;
+    match error.kind() {
+        Kind::ConnectionRefused | Kind::TimedOut | Kind::WouldBlock => NO_ANSWER.into(),
+        Kind::HostUnreachable | Kind::NetworkUnreachable | Kind::NetworkDown => {
+            "the receiver cannot be found on the network. It may be off".into()
+        }
+        Kind::ConnectionReset
+        | Kind::ConnectionAborted
+        | Kind::BrokenPipe
+        | Kind::UnexpectedEof => "the connection to the receiver was lost".into(),
+        _ => format!("could not reach the receiver: {error}"),
     }
 }
 
@@ -822,10 +851,9 @@ mod tests {
         assert!(client.check_settled(true, settle).is_ok());
         server.join().unwrap();
         // Now nobody listens there any more.
-        assert!(matches!(
-            client.check_settled(true, settle),
-            Err(Error::Http(_))
-        ));
+        let error = client.check_settled(true, settle).unwrap_err();
+        assert!(matches!(error, Error::Http(_)));
+        assert_eq!(error.to_string(), NO_ANSWER);
         let server = TcpListener::bind(("127.0.0.1", port)).unwrap();
         let answering = std::thread::spawn(move || {
             let (mut socket, _) = server.accept().unwrap();
