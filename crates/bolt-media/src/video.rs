@@ -6,6 +6,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use rust_h264::nal::{self as avc, NalUnitType, parse_sps_info};
 use rust_h264::threading::ThreadedDecoder;
 
+use crate::shape;
 use crate::ts::Codec;
 
 #[derive(Debug, Clone)]
@@ -181,6 +182,7 @@ struct H264 {
     timestamps: Timestamps,
     start: Start,
     interlaced: bool,
+    aspect: Option<f32>,
     fields: Fields,
     errors: u64,
 }
@@ -192,6 +194,7 @@ impl H264 {
             timestamps: Timestamps::default(),
             start: Start::default(),
             interlaced: false,
+            aspect: None,
             fields: Fields::default(),
             errors: 0,
         }
@@ -208,7 +211,7 @@ impl H264 {
                     bit_depth: f.bit_depth,
                     interlaced: self.interlaced,
                     lower_first: false,
-                    aspect: None,
+                    aspect: self.aspect,
                     pts,
                 });
             }
@@ -250,6 +253,8 @@ impl VideoDecoder for H264 {
         for sps in nals.iter().filter(|n| n.nal_unit_type == NalUnitType::Sps) {
             if let Ok(info) = parse_sps_info(sps) {
                 self.interlaced = !info.progressive;
+                self.aspect = shape::h264_sample(&sps.rbsp)
+                    .and_then(|sample| shape::aspect((info.width, info.height), sample));
             }
         }
         if let Some(pts) = pts

@@ -55,6 +55,11 @@ export component MainWindow inherits Window {
     in property <image> video;
     // Shape of the picture, which its pixel dimensions do not give.
     in property <float> aspect: 16 / 9;
+    // Made for older televisions, such as 4:3.
+    out property <bool> narrow: aspect < 1.5;
+    in-out property <bool> stretch;
+    property <float> shown-aspect: narrow && stretch ? 16 / 9 : aspect;
+    callback toggle-stretch();
     in property <bool> connected;
     in property <bool> connecting;
     in-out property <string> address;
@@ -117,8 +122,8 @@ export component MainWindow inherits Window {
     }
 
     Image {
-        width: min(root.width, root.height * root.aspect);
-        height: self.width / root.aspect;
+        width: min(root.width, root.height * root.shown-aspect);
+        height: self.width / root.shown-aspect;
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         source: root.video;
@@ -169,6 +174,8 @@ export component MainWindow inherits Window {
                 root.full-screen = !root.full-screen;
             } else if event.text == "a" {
                 root.open-sound();
+            } else if event.text == "w" {
+                root.toggle-stretch();
             } else if event.text == "+" || event.text == "=" {
                 root.change-volume(0.05);
             } else if event.text == "-" {
@@ -409,6 +416,11 @@ export component MainWindow inherits Window {
                     color: Theme.dim;
                     font-size: 13px;
                     wrap: word-wrap;
+                }
+                CheckBox {
+                    text: "Stretch 4:3 pictures to fill the screen";
+                    checked <=> root.stretch;
+                    toggled => { root.settings-changed(); }
                 }
                 Button {
                     text: "Done";

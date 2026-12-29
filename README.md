@@ -51,6 +51,7 @@ The receiver needs OpenWebif, which most Enigma2 images include, and streaming o
 | Esc | Show or hide the channel list |
 | G | Programme guide |
 | A | Sound tracks for this channel |
+| W | Stretch a 4:3 picture, or show it in its original shape |
 | + / - | Volume |
 | F or F11 | Full screen |
 | S | Settings |

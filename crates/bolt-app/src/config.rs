@@ -14,6 +14,8 @@ pub struct Config {
     pub volume: f32,
     /// Put the receiver in standby when its picture keeps the tuner busy.
     pub free_tuner: bool,
+    /// Stretch 4:3 pictures to fill a widescreen window.
+    pub stretch: bool,
     /// Preferred sound languages, best first.
     pub audio_languages: Vec<String>,
     /// Sound tracks chosen for single channels, by service reference.
@@ -33,6 +35,7 @@ impl Default for Config {
             channel: String::new(),
             volume: 1.0,
             free_tuner: true,
+            stretch: false,
             audio_languages: Vec::new(),
             channel_sound: BTreeMap::new(),
         }

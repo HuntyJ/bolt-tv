@@ -414,6 +414,7 @@ impl App {
         w.set_first_language(languages::index_of(config.audio_languages.first()));
         w.set_second_language(languages::index_of(config.audio_languages.get(1)));
         w.set_free_tuner(config.free_tuner);
+        w.set_stretch(config.stretch);
     }
 
     fn apply_settings(&self) {
@@ -427,11 +428,34 @@ impl App {
             let mut config = self.config.borrow_mut();
             config.audio_languages = chosen;
             config.free_tuner = w.get_free_tuner();
+            config.stretch = w.get_stretch();
             config.save();
         }
         if let (Some(viewer), Some(reference)) = (self.control.viewer(), self.playing_reference()) {
             viewer.set_sound(self.sound_choice(&reference));
         }
+    }
+
+    /// Switches 4:3 pictures between their own shape and the full width.
+    fn toggle_stretch(&self) {
+        let w = &self.window;
+        if !w.get_narrow() {
+            self.notify("This picture is already widescreen".into());
+            return;
+        }
+        let stretch = !w.get_stretch();
+        w.set_stretch(stretch);
+        {
+            let mut config = self.config.borrow_mut();
+            config.stretch = stretch;
+            config.save();
+        }
+        let text = if stretch {
+            "4:3 picture stretched"
+        } else {
+            "4:3 picture in its original shape"
+        };
+        self.notify(text.into());
     }
 
     fn notify(&self, text: String) {
@@ -594,7 +618,10 @@ fn start_self_test(timer: &Timer, app: &Rc<App>, folder: std::path::PathBuf) {
                 app.choose_sound(2);
                 app.window.set_panel(true);
             }
-            3 => app.open_guide(-1),
+            3 => {
+                app.toggle_stretch();
+                app.open_guide(-1);
+            }
             4 => app.window.set_settings_open(true),
             5 => {
                 // Fails only when already quitting.
@@ -667,6 +694,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     w.on_open_guide({
         let with = with.clone();
         move |index| with(&|app| app.open_guide(index))
+    });
+    w.on_toggle_stretch({
+        let with = with.clone();
+        move || with(&|app| app.toggle_stretch())
     });
     w.on_open_sound({
         let with = with.clone();
