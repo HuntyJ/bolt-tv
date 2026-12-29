@@ -1,7 +1,7 @@
 //! Video decoding for broadcast codecs.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 
 use rust_h264::nal::{self as avc, NalUnitType, parse_sps_info};
 use rust_h264::threading::ThreadedDecoder;
@@ -41,44 +41,109 @@ pub fn decoder(codec: Codec) -> Option<Box<dyn VideoDecoder>> {
 /// Reunites frames with timestamps, for decoders that do not carry them.
 ///
 /// Frames leave in display order, which is timestamp order, so each frame takes
-/// the smallest timestamp outstanding.
+/// the smallest timestamp outstanding. A lost picture or timestamp would shift
+/// every later frame, so each match is checked against the picture order count.
+/// How many timestamps are outstanding says nothing: with several threads that
+/// depends on how busy the computer is.
 #[derive(Default)]
 struct Timestamps {
     waiting: BinaryHeap<Reverse<i64>>,
-    /// Fewest timestamps ever left waiting after a frame, and recently.
-    fewest: Option<usize>,
-    recent: usize,
-    outputs: u32,
+    /// Timestamps of pictures that restart the order count.
+    restarts: VecDeque<i64>,
+    /// Order count and timestamp of the last frame.
+    last: Option<(i32, i64)>,
+    /// Order count and timestamp steps between recent frames.
+    step: Option<(i64, i64)>,
+    /// Frames in a row that agreed with `step`, and that did not.
+    steady: u32,
+    odd: u32,
 }
 
 impl Timestamps {
-    /// Longer than the gap between key frames, where decoders catch up.
-    const WINDOW: u32 = 250;
+    /// Agreeing frames needed before `step` is trusted.
+    const STEADY: u32 = 3;
+    /// Disagreeing frames after which the frame rate must have changed.
+    const ODD: u32 = 8;
+    const SECOND: i64 = 90_000;
 
-    fn push(&mut self, pts: i64) {
+    fn push(&mut self, pts: i64, restart: bool) {
         self.waiting.push(Reverse(pts));
+        if restart {
+            self.restarts.push_back(pts);
+        }
     }
 
-    fn pop(&mut self) -> Option<i64> {
-        let pts = self.waiting.pop().map(|Reverse(pts)| pts);
-        let left = self.waiting.len();
-        self.recent = if self.outputs == 0 {
-            left
-        } else {
-            self.recent.min(left)
-        };
-        self.outputs += 1;
-        if self.outputs == Self::WINDOW {
-            // Units that produced no frame leave their timestamps behind, which
-            // would delay every later frame.
-            let fewest = self.fewest.map_or(self.recent, |f| f.min(self.recent));
-            for _ in fewest..self.recent {
-                self.waiting.pop();
-            }
-            self.fewest = Some(fewest);
-            self.outputs = 0;
+    fn next(&self) -> Option<i64> {
+        self.waiting.peek().map(|Reverse(pts)| *pts)
+    }
+
+    fn drop_before(&mut self, pts: i64) {
+        while self.next().is_some_and(|next| next < pts) {
+            self.waiting.pop();
         }
-        pts
+    }
+
+    /// The timestamp of the next frame, whose picture order count is `order`.
+    fn pop(&mut self, order: i32) -> Option<i64> {
+        let Some((last_order, last_pts)) = self.last else {
+            let pts = self.waiting.pop()?.0;
+            self.last = Some((order, pts));
+            return Some(pts);
+        };
+        let orders = i64::from(order) - i64::from(last_order);
+        let pts = if orders > 0 {
+            self.pop_expected(orders, last_pts)
+        } else {
+            while self.restarts.front().is_some_and(|pts| *pts <= last_pts) {
+                self.restarts.pop_front();
+            }
+            if let Some(start) = self.restarts.front().copied()
+                && start - last_pts < Self::SECOND
+            {
+                self.restarts.pop_front();
+                self.drop_before(start);
+            }
+            self.waiting.pop().map(|Reverse(pts)| pts)
+        }?;
+        self.last = Some((order, pts));
+        Some(pts)
+    }
+
+    fn pop_expected(&mut self, orders: i64, last_pts: i64) -> Option<i64> {
+        if let Some((step_orders, step_pts)) = self.step
+            && self.steady >= Self::STEADY
+        {
+            let expected = last_pts + orders * step_pts / step_orders;
+            let near = |pts: i64| (pts - expected).abs() < step_pts / 2;
+            if self.next().is_some_and(near) {
+                self.odd = 0;
+            } else {
+                self.odd += 1;
+                if self.odd > Self::ODD {
+                    (self.step, self.steady, self.odd) = (None, 0, 0);
+                } else if self.waiting.iter().any(|Reverse(pts)| near(*pts)) {
+                    // Pictures that gave no frame left their timestamps behind.
+                    self.drop_before(expected - step_pts / 2);
+                } else if self.next().is_none_or(|next| next > expected) {
+                    // This frame's own timestamp was lost.
+                    return Some(expected);
+                }
+            }
+            return self.waiting.pop().map(|Reverse(pts)| pts);
+        }
+        let pts = self.waiting.pop()?.0;
+        let step = (orders, pts - last_pts);
+        // Frame rates such as 59.94 give steps that differ by rounding.
+        let agrees = self
+            .step
+            .is_some_and(|(o, p)| o == step.0 && (p - step.1).abs() <= 2);
+        if agrees {
+            self.steady += 1;
+        } else {
+            self.steady = 0;
+            self.step = (step.1 > 0).then_some(step);
+        }
+        Some(pts)
     }
 }
 
@@ -111,7 +176,7 @@ struct H264 {
     timestamps: Timestamps,
     start: Start,
     interlaced: bool,
-    previous: Option<i64>,
+    fields: Fields,
     errors: u64,
 }
 
@@ -122,14 +187,14 @@ impl H264 {
             timestamps: Timestamps::default(),
             start: Start::default(),
             interlaced: false,
-            previous: None,
+            fields: Fields::default(),
             errors: 0,
         }
     }
 
     fn emit(&mut self, frames: Vec<rust_h264::decoder::Frame>, out: &mut Vec<Frame>) {
         for f in frames {
-            let pts = self.timestamps.pop();
+            let pts = self.timestamps.pop(f.pic_order_cnt);
             if self.start.shows(pts) {
                 out.push(Frame {
                     width: f.width,
@@ -144,10 +209,26 @@ impl H264 {
     }
 }
 
-/// The second field of a frame can arrive as its own unit, half a frame later.
-/// The shortest whole frame of interlaced video is 3003 ticks.
-fn is_second_field(interlaced: bool, previous: Option<i64>, pts: i64) -> bool {
-    interlaced && previous.is_some_and(|p| (1..=2000).contains(&(pts - p)))
+/// Recognises the second field of a frame, which can arrive as its own unit,
+/// half a frame later. The shortest whole frame of interlaced video is 3003
+/// ticks.
+#[derive(Default)]
+struct Fields {
+    /// Timestamp of the last unit, unless it completed a pair.
+    first: Option<i64>,
+}
+
+impl Fields {
+    fn is_second(&mut self, interlaced: bool, pts: i64) -> bool {
+        let second = interlaced
+            && self
+                .first
+                .is_some_and(|first| (1..=2000).contains(&(pts - first)));
+        // The next frame is also half a frame after a second field, so a
+        // completed pair must not be compared with what follows it.
+        self.first = (!second).then_some(pts);
+        second
+    }
 }
 
 impl VideoDecoder for H264 {
@@ -164,11 +245,13 @@ impl VideoDecoder for H264 {
                 self.interlaced = !info.progressive;
             }
         }
-        if let Some(pts) = pts {
-            if !is_second_field(self.interlaced, self.previous, pts) {
-                self.timestamps.push(pts);
-            }
-            self.previous = Some(pts);
+        if let Some(pts) = pts
+            && !self.fields.is_second(self.interlaced, pts)
+        {
+            let restart = nals
+                .iter()
+                .any(|n| n.nal_unit_type == NalUnitType::SliceIdr);
+            self.timestamps.push(pts, restart);
         }
         for nal in &nals {
             match self.decoder.decode_nal(nal) {
@@ -208,7 +291,7 @@ impl Hevc {
     }
 
     fn emit(&mut self, f: rust_h265::Frame, out: &mut Vec<Frame>) {
-        let pts = self.timestamps.pop();
+        let pts = self.timestamps.pop(f.pic_order_cnt);
         if f.chroma_format_idc == 1 && self.start.shows(pts) {
             out.push(Frame {
                 width: f.width,
@@ -229,19 +312,25 @@ fn plane_bytes(plane: rust_h265::PixelData) -> Vec<u8> {
     }
 }
 
-/// Whether an Annex B unit holds a picture decoding can begin at.
-fn hevc_has_key_picture(data: &[u8]) -> bool {
+/// Whether an Annex B unit holds a picture of one of these types. Decoding can
+/// begin at 16 to 21, of which 16 to 20 restart the picture order count.
+fn hevc_has_picture(data: &[u8], types: std::ops::RangeInclusive<u8>) -> bool {
     data.windows(4)
-        .any(|w| w[..3] == [0, 0, 1] && (16..=21).contains(&(w[3] >> 1 & 0x3f)))
+        .any(|w| w[..3] == [0, 0, 1] && types.contains(&(w[3] >> 1 & 0x3f)))
 }
 
 impl VideoDecoder for Hevc {
     fn decode(&mut self, data: &[u8], pts: Option<i64>, out: &mut Vec<Frame>) {
-        if !self.start.accept(hevc_has_key_picture(data), pts) {
+        if !self.start.accept(hevc_has_picture(data, 16..=21), pts) {
+            return;
+        }
+        if !self.start.shows(pts) {
+            // The decoder skips pictures that need data from before the start,
+            // which would leave their timestamps behind.
             return;
         }
         if let Some(pts) = pts {
-            self.timestamps.push(pts);
+            self.timestamps.push(pts, hevc_has_picture(data, 16..=20));
         }
         for nal in rust_h265::parse_annex_b(data) {
             match self.decoder.decode_nal(&nal) {
@@ -273,29 +362,87 @@ impl VideoDecoder for Hevc {
 mod tests {
     use super::*;
 
+    const FRAME: i64 = 3600;
+
+    /// Decodes `count` pictures in display order, with `behind` still in the
+    /// decoder at each step, and returns the wrong timestamps. `lost` pictures
+    /// give no frame, and `unstamped` ones come without a timestamp.
+    fn mismatches(
+        count: i64,
+        behind: impl Fn(i64) -> usize,
+        restart_every: i64,
+        lost: &[i64],
+        unstamped: &[i64],
+    ) -> Vec<(i64, Option<i64>)> {
+        let mut t = Timestamps::default();
+        let mut decoding = VecDeque::new();
+        let mut wrong = Vec::new();
+        for n in 0..count {
+            if !unstamped.contains(&n) {
+                t.push(n * FRAME, n % restart_every == 0);
+            }
+            if !lost.contains(&n) {
+                decoding.push_back(n);
+            }
+            while decoding.len() > behind(n) {
+                let frame = decoding.pop_front().unwrap();
+                let pts = t.pop((frame % restart_every) as i32 * 2);
+                if pts != Some(frame * FRAME) {
+                    wrong.push((frame, pts));
+                }
+            }
+        }
+        wrong
+    }
+
     #[test]
     fn frames_take_timestamps_in_display_order() {
         let mut t = Timestamps::default();
         for pts in [0, 300, 100, 200] {
-            t.push(pts);
+            t.push(pts, false);
         }
-        assert_eq!([t.pop(), t.pop(), t.pop()], [Some(0), Some(100), Some(200)]);
+        assert_eq!(
+            [t.pop(0), t.pop(2), t.pop(4)],
+            [Some(0), Some(100), Some(200)]
+        );
     }
 
     #[test]
-    fn recovers_from_a_unit_that_gave_no_frame() {
+    fn timestamps_do_not_depend_on_how_far_behind_the_decoder_is() {
+        // The computer becomes busy after a while.
+        let behind = |n| if n < 300 { 4 } else { 9 };
+        assert_eq!(mismatches(1500, behind, i64::MAX, &[], &[]), []);
+        assert_eq!(mismatches(1500, behind, 32, &[], &[]), []);
+    }
+
+    #[test]
+    fn recovers_from_pictures_that_gave_no_frame() {
+        assert_eq!(mismatches(200, |_| 6, i64::MAX, &[90, 91, 120], &[]), []);
+        // Lost just before the order count restarts, which hides the gap.
+        assert_eq!(mismatches(200, |_| 6, 32, &[62, 63, 100], &[]), []);
+    }
+
+    #[test]
+    fn recovers_from_a_missing_timestamp() {
+        assert_eq!(mismatches(200, |_| 6, i64::MAX, &[], &[90, 120]), []);
+    }
+
+    #[test]
+    fn accepts_a_new_frame_rate() {
         let mut t = Timestamps::default();
-        // Steady decoding, four frames behind the input.
-        (0..4).for_each(|n| t.push(n));
-        let mut lag = 0;
-        for n in 4..1500 {
-            t.push(n);
-            if n == 600 {
-                continue; // This one is lost.
+        let mut pts = 0;
+        for n in 0..100 {
+            pts += if n < 50 {
+                3600
+            } else {
+                1501 + i64::from(n % 2)
+            };
+            t.push(pts, false);
+            let found = t.pop(n * 2);
+            if !(50..70).contains(&n) {
+                assert_eq!(found, Some(pts), "frame {n}");
             }
-            lag = n - t.pop().unwrap();
         }
-        assert_eq!(lag, 4);
     }
 
     #[test]
@@ -311,16 +458,28 @@ mod tests {
 
     #[test]
     fn recognises_second_fields() {
-        assert!(is_second_field(true, Some(3600), 5400));
-        assert!(!is_second_field(true, Some(3600), 7200));
-        assert!(!is_second_field(true, Some(7200), 3600));
+        let seconds = |interlaced, units: &[i64]| -> Vec<bool> {
+            let mut fields = Fields::default();
+            units
+                .iter()
+                .map(|pts| fields.is_second(interlaced, *pts))
+                .collect()
+        };
+        assert_eq!(seconds(true, &[3600, 5400]), [false, true]);
+        assert_eq!(seconds(true, &[3600, 7200, 3600]), [false; 3]);
+        // A frame straight after a pair is not part of it, whether it comes as
+        // one unit or two.
+        assert_eq!(
+            seconds(true, &[0, 1800, 3600, 7200, 9000, 10800, 12600]),
+            [false, true, false, false, true, false, true]
+        );
         // 720p50 frames are as close together as fields.
-        assert!(!is_second_field(false, Some(3600), 5400));
+        assert_eq!(seconds(false, &[3600, 5400]), [false, false]);
     }
 
     #[test]
     fn finds_hevc_key_pictures() {
-        assert!(hevc_has_key_picture(&[0, 0, 0, 1, 19 << 1, 1, 0]));
-        assert!(!hevc_has_key_picture(&[0, 0, 0, 1, 1 << 1, 1, 0]));
+        assert!(hevc_has_picture(&[0, 0, 0, 1, 19 << 1, 1, 0], 16..=21));
+        assert!(!hevc_has_picture(&[0, 0, 0, 1, 1 << 1, 1, 0], 16..=21));
     }
 }
