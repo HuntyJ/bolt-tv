@@ -193,6 +193,8 @@ jobs:
     timeout-minutes: 60
     env:
       IMAGE: system-images;android-34;android-tv;x86
+      # The tools do not agree on a place by themselves.
+      ANDROID_AVD_HOME: ${{ github.workspace }}/avd
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable && rustup default stable
@@ -202,20 +204,22 @@ jobs:
       - name: Install the emulator
         run: |
           tools=$ANDROID_HOME/cmdline-tools/latest/bin
+          mkdir -p "$ANDROID_AVD_HOME"
           (yes || true) | "$tools/sdkmanager" --licenses > /dev/null
           "$tools/sdkmanager" --install emulator platform-tools "$IMAGE" > /dev/null
           echo no | "$tools/avdmanager" create avd -n tv -k "$IMAGE" -d tv_1080p
+          echo "disk.dataPartition.size=4G" >> "$ANDROID_AVD_HOME/tv.avd/config.ini"
           sudo chmod a+rw /dev/kvm
       - name: Start the app
         run: |
           export PATH=$ANDROID_HOME/platform-tools:$PATH
           "$ANDROID_HOME/emulator/emulator" -avd tv -no-window -no-audio -no-boot-anim \
             -no-snapshot -gpu swiftshader_indirect -memory 2048 > emulator.txt 2>&1 &
-          if ! timeout 300 adb wait-for-device shell \
-              'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'; then
-            cat emulator.txt
-            exit 1
-          fi
+          for _ in $(seq 150); do
+            [ "$(adb shell getprop sys.boot_completed 2> /dev/null)" != 1 ] || break
+            kill -0 $! || { cat emulator.txt; exit 1; }
+            sleep 2
+          done
           python3 .github/smoke/android.py emulator.apk pictures
       - uses: actions/upload-artifact@v7
         if: always()
