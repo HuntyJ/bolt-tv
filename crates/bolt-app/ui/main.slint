@@ -181,9 +181,11 @@ export component MainWindow inherits Window {
     preferred-height: 720px;
     min-width: 480px;
     min-height: 270px;
-    background: root.video-behind ? transparent : black;
+    background: root.video-behind || root.covered ? transparent : black;
     // The device shows the picture itself, behind this window.
     in property <bool> video-behind;
+    // While Android shows the logo in front, and then maybe the picture behind.
+    in property <bool> covered;
     callback video-moved(length, length, length, length);
 
     in property <image> video;
@@ -1248,7 +1250,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    if !root.connected && root.setup-page == SetupPage.none: Rectangle {
+    if !root.connected && !root.covered && root.setup-page == SetupPage.none: Rectangle {
         background: #0b0e14;
         VerticalLayout {
             alignment: center;

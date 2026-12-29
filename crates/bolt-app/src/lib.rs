@@ -1695,11 +1695,24 @@ fn start_self_test(timer: &Timer, app: &Rc<App>, folder: std::path::PathBuf) {
     });
 }
 
-/// Whether there is nothing to show yet but the page for connecting.
+/// Makes the interface draw all it has, as the logo in front is about to go.
+pub fn uncover() {
+    APP.with_borrow(|app| {
+        if let Some(app) = app {
+            // Otherwise the picture could disappear for a moment.
+            app.follow_video();
+            app.window.set_covered(false);
+        }
+    });
+}
+
+/// Whether the logo is all there is to show: no picture yet, and no page.
 pub fn is_starting() -> bool {
     APP.with_borrow(|app| {
         app.as_ref().is_none_or(|app| {
-            !app.window.get_connected() && app.window.get_setup_page() == SetupPage::None
+            let w = &app.window;
+            let picture = w.get_video_behind() || w.get_video().size().width > 0;
+            w.get_covered() && !picture && w.get_setup_page() == SetupPage::None
         })
     })
 }
@@ -1747,6 +1760,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     window.set_television(
         TELEVISION.load(Ordering::Relaxed) || std::env::var_os("BOLT_TELEVISION").is_some(),
     );
+
+    window.set_covered(cfg!(target_os = "android"));
 
     let app = Rc::new(App {
         control: Control::new(audio.as_ref().map(AudioOutput::queue), config.free_tuner),

@@ -36,6 +36,15 @@ pub fn set_screen(screen: Screen) {
     SCREEN_CHANGED.notify_all();
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+
+static ON_PICTURE: Mutex<Option<Job>> = Mutex::new(None);
+
+/// Runs this once, when a decoder shows its next picture by itself.
+pub fn on_picture(job: impl FnOnce() + Send + 'static) {
+    *ON_PICTURE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(job));
+}
+
 fn screen() -> Option<NativeWindow> {
     const PATIENCE: Duration = Duration::from_secs(2);
     let guard = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -292,10 +301,19 @@ impl Show for KeptBuffer {
         if let Some(buffer) = self.take() {
             // Fails only if the decoder has stopped, which takes the picture
             // with it.
-            let _ = self
+            let shown = self
                 .device
                 .0
                 .release_output_buffer_at_time(buffer, nanoseconds(at));
+            if shown.is_ok() {
+                let job = ON_PICTURE
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(job) = job {
+                    job();
+                }
+            }
         }
     }
 }

@@ -334,6 +334,21 @@ impl Drop for AudioOutput {
     }
 }
 
+/// A stream that is stopped before it is closed.
+struct Playing(cpal::Stream);
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        // Fails if the device is gone, which stops the sound as well.
+        let _ = self.0.pause();
+        if cfg!(target_os = "android") {
+            // Up to Android 9, the system may still be asking for sound, and
+            // crashes if the stream disappears meanwhile.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 /// Replaces the stream whenever its device is lost.
 fn keep_open(
     queue: &Arc<AudioQueue>,
@@ -342,7 +357,7 @@ fn keep_open(
     received: &Receiver<Event>,
 ) {
     let mut number = 0;
-    let mut stream = Some(stream);
+    let mut stream = Some(Playing(stream));
     let mut needed = true;
     loop {
         let event = if stream.is_some() || !needed {
@@ -363,7 +378,7 @@ fn keep_open(
         drop(stream.take());
         number += 1;
         if needed {
-            stream = open_stream(queue, events, number).ok();
+            stream = open_stream(queue, events, number).ok().map(Playing);
         }
     }
 }

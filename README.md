@@ -66,7 +66,7 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -p bolt-app
 
 ### Android
 
-The Android version is unfinished and not part of the releases yet. It is made for televisions and streaming sticks with Android 8 or later, and has been tried on an NVIDIA Shield TV and a Fire TV Stick (3rd generation). On the Fire TV Stick it takes about seven seconds to start.
+The Android version is unfinished and not part of the releases yet. It is made for televisions and streaming sticks with Android 8 or later, and has been tried on an NVIDIA Shield TV and a Fire TV Stick (3rd generation). On the Fire TV Stick the picture appears after about three seconds, and the menus after about eight.
 
 Building it needs an Android SDK with a platform, build tools and an NDK, and a JDK:
 

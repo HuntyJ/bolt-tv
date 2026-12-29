@@ -20,7 +20,7 @@ mod platform;
 mod platform;
 
 #[cfg(target_os = "android")]
-pub use platform::{Screen, set_screen};
+pub use platform::{Screen, on_picture, set_screen};
 
 static ALLOWED: AtomicBool = AtomicBool::new(true);
 

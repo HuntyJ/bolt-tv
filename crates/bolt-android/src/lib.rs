@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use android_activity::input::{InputEvent, KeyAction, KeyMapChar, Keycode, MotionAction};
 use android_activity::{AndroidApp, AndroidAppWaker, InputStatus, MainEvent, PollEvent};
-use bolt_media::gpu::{Screen, set_screen};
+use bolt_media::gpu::{Screen, on_picture, set_screen};
 use i_slint_core::graphics::wgpu_30::SurfaceTarget;
 use i_slint_renderer_femtovg::wgpu::WGPUBackend;
 use i_slint_renderer_femtovg::{FemtoVGRenderer, FemtoVGRendererExt};
@@ -37,6 +37,11 @@ fn android_main(app: AndroidApp) {
     set_screen(Screen::Coming);
     let behind = Behind::new(app.clone());
     behind.show_logo();
+    // The interface may take seconds longer than the picture.
+    on_picture({
+        let behind = behind.clone();
+        move || behind.hide_logo()
+    });
     let window = AndroidWindow::new(app.clone(), behind.clone());
     let scale = Rc::downgrade(&window);
     bolt_app::on_video_moved(move |area| {
@@ -116,8 +121,7 @@ impl Platform for AndroidPlatform {
                 self.window.renderer.render()?;
                 pages = pages.saturating_add(ready.into());
             }
-            // The first drawing after a change of page may still be empty.
-            self.window.uncover(pages >= 2);
+            self.window.uncover(pages);
         }
     }
 
@@ -237,15 +241,23 @@ impl AndroidWindow {
         });
     }
 
-    /// Takes the logo away once there is something behind it, or if connecting
-    /// takes long enough to say so.
-    fn uncover(&self, ready: bool) {
+    /// Takes the logo away once something worth seeing has been drawn this many
+    /// times. If that takes too long, the page for connecting has to do.
+    fn uncover(&self, pages: u32) {
         const PATIENCE: Duration = Duration::from_secs(4);
-        if let Some(since) = self.logo.get()
-            && (ready || since.elapsed() > PATIENCE)
-        {
-            self.logo.set(None);
-            self.behind.hide_logo();
+        let Some(since) = self.logo.get() else {
+            return;
+        };
+        match pages {
+            0 if since.elapsed() > PATIENCE => bolt_app::uncover(),
+            0 => {}
+            // The first drawing after a change of page may still be empty.
+            1 => self.redraw.set(true),
+            _ => {
+                self.logo.set(None);
+                self.behind.hide_logo();
+                bolt_app::uncover();
+            }
         }
     }
 
