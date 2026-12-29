@@ -18,6 +18,8 @@ pub struct Config {
     pub stretch: bool,
     /// Preferred sound languages, best first.
     pub audio_languages: Vec<String>,
+    /// Favourite channels in order, by service reference.
+    pub favourites: Vec<String>,
     /// Sound tracks chosen for single channels, by service reference.
     pub channel_sound: BTreeMap<String, SoundTrack>,
 }
@@ -37,6 +39,7 @@ impl Default for Config {
             free_tuner: true,
             stretch: false,
             audio_languages: Vec::new(),
+            favourites: Vec::new(),
             channel_sound: BTreeMap::new(),
         }
     }

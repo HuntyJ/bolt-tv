@@ -13,6 +13,7 @@ What works:
 - All the receiver's bouquets and channels, with the programme guide
 - MPEG-2 (standard definition) and H.264 video, including interlaced channels
 - MPEG, AAC and Dolby Digital sound
+- Search, and a list of favourites
 - Preferred sound languages, plus a separate choice for each channel
 - Freeing the receiver's tuner when the television is using it
 
@@ -49,12 +50,20 @@ The receiver needs OpenWebif, which most Enigma2 images include, and streaming o
 | Left / Right | Change bouquet in the channel list |
 | Enter | Open the channel list, or watch the selected channel |
 | Esc | Show or hide the channel list |
+| / or Ctrl+F | Search all channels |
+| B | Add the channel to your favourites, or remove it |
 | G | Programme guide |
 | A | Sound tracks for this channel |
 | W | Stretch a 4:3 picture, or show it in its original shape |
 | + / - | Volume |
 | F or F11 | Full screen |
 | S | Settings |
+
+### Favourites and search
+
+Press **B** to add the channel you are watching to your favourites, or the selected one if the channel list is open. You can also click the star beside it. Favourites come before the receiver's own bouquets, and are kept on this computer, not on the receiver.
+
+Search ignores accents, capitals and spaces, so `rtl 2` finds RTL2.
 
 ### Sound languages
 

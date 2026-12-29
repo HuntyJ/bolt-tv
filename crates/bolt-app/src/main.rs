@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod channels;
 mod config;
 mod control;
 mod languages;
@@ -15,8 +16,9 @@ use bolt_media::output::AudioOutput;
 use bolt_media::player::{SoundChoice, Status};
 use bolt_media::ts::{Codec, Track};
 use chrono::{Local, TimeZone};
-use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
+use channels::{FAVOURITES, Place};
 use config::{Config, SoundTrack};
 use control::Control;
 use video_surface::VideoSurface;
@@ -24,6 +26,8 @@ use video_surface::VideoSurface;
 slint::include_modules!();
 
 const BANNER_TIME: Duration = Duration::from_secs(5);
+/// More matches than anyone would scroll through.
+const MOST_RESULTS: usize = 200;
 const GUIDE_REFRESH: Duration = Duration::from_secs(60);
 
 thread_local! {
@@ -37,12 +41,15 @@ struct App {
     audio: Option<AudioOutput>,
     config: RefCell<Config>,
     client: RefCell<Option<Client>>,
+    /// The favourites, then the receiver's bouquets.
     bouquets: RefCell<Vec<Bouquet>>,
     bouquet: Cell<usize>,
     /// Current and following programmes by channel.
     events: RefCell<HashMap<String, Vec<Event>>>,
     /// Bouquet and channel being watched.
-    playing: Cell<Option<(usize, usize)>>,
+    playing: Cell<Option<Place>>,
+    /// Channels in the open search.
+    results: RefCell<Vec<Place>>,
     /// Tracks in the open sound list.
     sound_tracks: RefCell<Vec<Track>>,
     banner_until: Cell<Option<Instant>>,
@@ -95,7 +102,7 @@ impl App {
         );
     }
 
-    fn connected(&self, address: String, client: Client, bouquets: Vec<Bouquet>) {
+    fn connected(&self, address: String, client: Client, mut bouquets: Vec<Bouquet>) {
         self.config.borrow_mut().address = address;
         self.config.borrow().save();
         *self.client.borrow_mut() = Some(client);
@@ -105,17 +112,20 @@ impl App {
             .flat_map(|b| &b.channels)
             .map(|c| c.reference.as_str())
             .collect();
-        let totals = format!("{} channels in {} bouquets", distinct.len(), bouquets.len());
+        let totals = format!("{} channels", distinct.len());
         self.window.set_totals(totals.into());
-        let last = self.config.borrow().channel.clone();
-        let place = bouquets.iter().enumerate().find_map(|(b, bouquet)| {
-            let c = bouquet.channels.iter().position(|c| c.reference == last)?;
-            Some((b, c))
-        });
+        let favourites = channels::favourites(&bouquets, &self.config.borrow().favourites);
+        let start = if favourites.channels.is_empty() {
+            FAVOURITES + 1
+        } else {
+            FAVOURITES
+        };
+        bouquets.insert(FAVOURITES, favourites);
+        let place = channels::locate(&bouquets, &self.config.borrow().channel, FAVOURITES);
         *self.bouquets.borrow_mut() = bouquets;
         self.window.set_connected(true);
         self.window.invoke_focus_keys();
-        let (bouquet, channel) = place.unwrap_or_default();
+        let (bouquet, channel) = place.unwrap_or((start, 0));
         self.show_bouquet(bouquet, channel);
         if place.is_some() {
             self.tune(channel);
@@ -136,6 +146,7 @@ impl App {
             return;
         };
         let events = self.events.borrow();
+        let config = self.config.borrow();
         let now = Local::now().timestamp();
         let rows: Vec<ChannelRow> = bouquet
             .channels
@@ -149,6 +160,7 @@ impl App {
                     now: current.map_or("", |e| &e.title).into(),
                     next: next.map_or("", |e| &e.title).into(),
                     progress: current.map_or(0.0, |e| progress(e, now)),
+                    favourite: config.favourites.contains(&channel.reference),
                 }
             })
             .collect();
@@ -161,16 +173,18 @@ impl App {
             return;
         };
         let wanted = self.bouquet.get();
-        let Some(reference) = self
-            .bouquets
-            .borrow()
-            .get(wanted)
-            .map(|b| b.reference.clone())
-        else {
+        let sources = channels::sources(&self.bouquets.borrow(), wanted);
+        if sources.is_empty() {
             return;
-        };
+        }
         background(
-            move || client.now_next(&reference),
+            move || {
+                let mut events = Vec::new();
+                for reference in &sources {
+                    events.extend(client.now_next(reference)?);
+                }
+                Ok::<_, bolt_enigma2::Error>(events)
+            },
             move |app, result| match result {
                 Ok(events) => {
                     let mut by_channel: HashMap<String, Vec<Event>> = HashMap::new();
@@ -237,6 +251,86 @@ impl App {
         if self.bouquet.get() == bouquet {
             self.window.set_selected(index as i32);
             self.window.invoke_reveal();
+        }
+    }
+
+    /// Adds a channel in the list to the favourites, or removes it. A negative
+    /// `index` means the channel being watched.
+    fn toggle_favourite(&self, index: i32) {
+        let place = match usize::try_from(index) {
+            Ok(index) => Some((self.bouquet.get(), index)),
+            Err(_) => self.playing.get(),
+        };
+        let Some(channel) = place.and_then(|(bouquet, index)| {
+            let bouquets = self.bouquets.borrow();
+            bouquets.get(bouquet)?.channels.get(index).cloned()
+        }) else {
+            return;
+        };
+        let playing = self.playing_reference();
+        let added = {
+            let mut config = self.config.borrow_mut();
+            let before = config.favourites.len();
+            config.favourites.retain(|f| *f != channel.reference);
+            let added = config.favourites.len() == before;
+            if added {
+                config.favourites.push(channel.reference);
+            }
+            config.save();
+            added
+        };
+        {
+            let mut bouquets = self.bouquets.borrow_mut();
+            let favourites = channels::favourites(
+                &bouquets[FAVOURITES + 1..],
+                &self.config.borrow().favourites,
+            );
+            bouquets[FAVOURITES] = favourites;
+            // The channel being watched may have moved within the favourites, or
+            // left them.
+            if let (Some((bouquet, _)), Some(playing)) = (self.playing.get(), playing) {
+                self.playing
+                    .set(channels::locate(&bouquets, &playing, bouquet));
+            }
+        }
+        self.show_channels();
+        let count = self.window.get_channels().row_count() as i32;
+        let selected = self.window.get_selected().min(count - 1).max(0);
+        self.window.set_selected(selected);
+        let change = if added { "added to" } else { "removed from" };
+        self.notify(format!("{} {change} favourites", channel.name));
+    }
+
+    fn search(&self, query: &str) {
+        let bouquets = self.bouquets.borrow();
+        let config = self.config.borrow();
+        let mut results = channels::search(&bouquets, query);
+        results.truncate(MOST_RESULTS);
+        let rows: Vec<ResultRow> = results
+            .iter()
+            .map(|&(b, c)| {
+                let channel = &bouquets[b].channels[c];
+                ResultRow {
+                    name: channel.name.as_str().into(),
+                    bouquet: bouquets[b].name.as_str().into(),
+                    favourite: config.favourites.contains(&channel.reference),
+                }
+            })
+            .collect();
+        self.window.set_results(ModelRc::new(VecModel::from(rows)));
+        self.window.set_result_selected(0);
+        *self.results.borrow_mut() = results;
+    }
+
+    /// Watches a channel from the search, and shows the bouquet it is in.
+    fn choose_result(&self, index: i32) {
+        let place = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.results.borrow().get(i).copied());
+        if let Some((bouquet, channel)) = place {
+            self.window.set_search_open(false);
+            self.show_bouquet(bouquet, channel);
+            self.tune_to(bouquet, channel);
         }
     }
 
@@ -578,9 +672,33 @@ fn attach_video(app: &Rc<App>) -> Result<(), slint::SetRenderingNotifierError> {
         })
 }
 
+/// Presses keys, separated by spaces: single characters or the names below.
+fn press_keys(window: &slint::Window, keys: &str) {
+    use slint::platform::{Key, WindowEvent};
+    for key in keys.split_whitespace() {
+        let text: slint::SharedString = match key {
+            "Up" => Key::UpArrow.into(),
+            "Down" => Key::DownArrow.into(),
+            "Left" => Key::LeftArrow.into(),
+            "Right" => Key::RightArrow.into(),
+            "Enter" => Key::Return.into(),
+            "Esc" => Key::Escape.into(),
+            "Space" => " ".into(),
+            other => other.into(),
+        };
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+    }
+}
+
 /// Reports playback statistics and saves a picture of the window every three
 /// seconds, five times, then quits. For testing without a person watching.
+/// `BOLT_SELF_TEST_KEYS` gives keys to press after each picture instead of the
+/// usual steps, with a semicolon between steps.
 fn start_self_test(timer: &Timer, app: &Rc<App>, folder: std::path::PathBuf) {
+    let keys: Option<Vec<String>> = std::env::var("BOLT_SELF_TEST_KEYS")
+        .ok()
+        .map(|k| k.split(';').map(str::to_owned).collect());
     let weak = Rc::downgrade(app);
     let step = Cell::new(0);
     timer.start(TimerMode::Repeated, Duration::from_secs(3), move || {
@@ -611,6 +729,14 @@ fn start_self_test(timer: &Timer, app: &Rc<App>, folder: std::path::PathBuf) {
                 }
             }
             Err(e) => println!("could not take a picture: {e}"),
+        }
+        if let Some(keys) = &keys {
+            match keys.get(step.get() - 1) {
+                Some(keys) => press_keys(app.window.window(), keys),
+                // Fails only when already quitting.
+                None => drop(slint::quit_event_loop()),
+            }
+            return;
         }
         match step.get() {
             1 => app.open_sound(),
@@ -660,6 +786,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bouquet: Cell::new(0),
         events: RefCell::default(),
         playing: Cell::new(None),
+        results: RefCell::default(),
         sound_tracks: RefCell::default(),
         banner_until: Cell::new(None),
         notice: RefCell::default(),
@@ -694,6 +821,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     w.on_open_guide({
         let with = with.clone();
         move |index| with(&|app| app.open_guide(index))
+    });
+    w.on_toggle_favourite({
+        let with = with.clone();
+        move |index| with(&|app| app.toggle_favourite(index))
+    });
+    w.on_search({
+        let with = with.clone();
+        move |query| with(&|app| app.search(&query))
+    });
+    w.on_choose_result({
+        let with = with.clone();
+        move |index| with(&|app| app.choose_result(index))
     });
     w.on_toggle_stretch({
         let with = with.clone();
