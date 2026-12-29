@@ -1,4 +1,4 @@
-import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView, Palette } from "std-widgets.slint";
+import { Button as FormButton, CheckBox, ComboBox, LineEdit, ListView, ScrollView, Palette } from "std-widgets.slint";
 
 export struct ChannelRow {
     number: int,
@@ -95,10 +95,136 @@ component Row inherits Rectangle {
     @children
 }
 
+// A button for fingers and mice, outside of forms. It has no outline: preparing
+// to draw the first one stops the interface for a second or more on televisions.
+component Button inherits Rectangle {
+    in property <string> text;
+    callback clicked <=> touch.clicked;
+    min-width: label.min-width + 24px;
+    height: 32px;
+    border-radius: 4px;
+    background: touch.pressed ? #ffffff0c : touch.has-hover ? #ffffff24 : #ffffff14;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { touch.clicked(); }
+    touch := TouchArea { }
+    label := Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: 14px;
+    }
+}
+
+// The letters for typing with a remote control.
+global Letters {
+    out property <[string]> all: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    out property <int> across: 6;
+    out property <int> down: 6;
+    // These two follow the letters.
+    out property <int> delete: 36;
+    out property <int> clear: 37;
+}
+
+component LetterKey inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked <=> touch.clicked;
+    height: 40px;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    border-radius: 6px;
+    background: selected ? Theme.selected : #ffffff14;
+    touch := TouchArea { }
+    Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: 17px;
+    }
+}
+
+// An image, because not every device has a font with a star, and preparing to
+// draw the first pointed shape stops the interface like the first outline.
+component Star inherits Image {
+    width: 18px;
+    height: 18px;
+    source: @image-url("star.svg");
+}
+
 component Label inherits Text {
     color: Theme.text;
     overflow: elide;
     vertical-alignment: center;
+}
+
+// Where the highlighted control is, so that forms can bring it into view.
+global Highlight {
+    in-out property <length> top;
+    in-out property <length> bottom;
+    in-out property <int> moves;
+    public function at(top: length, height: length) {
+        self.top = top;
+        self.bottom = top + height;
+        self.moves += 1;
+    }
+}
+
+component Choice inherits ComboBox {
+    changed has-focus => {
+        if self.has-focus {
+            Highlight.at(self.absolute-position.y, self.height);
+        }
+    }
+}
+
+component Tick inherits CheckBox {
+    min-height: 30px;
+    changed has-focus => {
+        if self.has-focus {
+            Highlight.at(self.absolute-position.y, self.height);
+        }
+    }
+}
+
+component Push inherits FormButton {
+    changed has-focus => {
+        if self.has-focus {
+            Highlight.at(self.absolute-position.y, self.height);
+        }
+    }
+}
+
+component Field inherits LineEdit {
+    changed has-focus => {
+        if self.has-focus {
+            Highlight.at(self.absolute-position.y, self.height);
+        }
+    }
+}
+
+// A page of controls. The arrow keys move between them, for remote controls.
+component Form inherits FocusScope {
+    callback move-focus(bool);
+    // Taken before the controls, some of which would change their value.
+    capture-key-pressed(event) => {
+        if event.text == Key.UpArrow || event.text == Key.DownArrow {
+            root.move-focus(event.text == Key.DownArrow);
+            return accept;
+        }
+        reject
+    }
+}
+
+// Scrolls to the highlighted control.
+component Page inherits ScrollView {
+    property <int> moves: Highlight.moves;
+    changed moves => {
+        if Highlight.top < root.absolute-position.y + 30px {
+            root.content-y = min(0px, root.content-y + root.absolute-position.y + 30px - Highlight.top);
+        } else if Highlight.bottom > root.absolute-position.y + root.visible-height - 30px {
+            root.content-y = max(min(0px, root.visible-height - root.content-height),
+                root.content-y - (Highlight.bottom - root.absolute-position.y - root.visible-height + 30px));
+        }
+    }
 }
 
 component LanguageSettings inherits VerticalLayout {
@@ -110,19 +236,19 @@ component LanguageSettings inherits VerticalLayout {
     callback changed();
     spacing: 12px;
     Label { text: "Sound language"; font-size: 15px; }
-    ComboBox {
+    Choice {
         model: root.languages;
         current-index <=> root.first-language;
         selected => { root.changed(); }
     }
     Label { text: "If that is not available"; font-size: 15px; }
-    ComboBox {
+    Choice {
         model: root.languages;
         current-index <=> root.second-language;
         selected => { root.changed(); }
     }
     Label { text: "Subtitles"; font-size: 15px; }
-    ComboBox {
+    Choice {
         model: root.subtitle-languages;
         current-index <=> root.subtitle-language;
         selected => { root.changed(); }
@@ -135,7 +261,7 @@ component PlaybackSettings inherits VerticalLayout {
     in-out property <bool> stretch;
     callback changed();
     spacing: 12px;
-    CheckBox {
+    Tick {
         text: "Switch the receiver to standby if it is using the tuner";
         checked <=> root.free-tuner;
         toggled => { root.changed(); }
@@ -146,7 +272,7 @@ component PlaybackSettings inherits VerticalLayout {
         font-size: 13px;
         wrap: word-wrap;
     }
-    CheckBox {
+    Tick {
         text: "Use the graphics card for 4K channels";
         checked <=> root.graphics-card;
         toggled => { root.changed(); }
@@ -157,7 +283,7 @@ component PlaybackSettings inherits VerticalLayout {
         font-size: 13px;
         wrap: word-wrap;
     }
-    CheckBox {
+    Tick {
         text: "Stretch 4:3 pictures to fill the screen";
         checked <=> root.stretch;
         toggled => { root.changed(); }
@@ -165,6 +291,7 @@ component PlaybackSettings inherits VerticalLayout {
 }
 
 export component MainWindow inherits Window {
+    icon: @image-url("../../../assets/logo.svg");
     // Everything here is dark, whatever the system prefers.
     init => { Palette.color-scheme = ColorScheme.dark; }
     title: "Bolt TV";
@@ -280,6 +407,19 @@ export component MainWindow inherits Window {
     callback choose-result(int);
     callback choose-menu(int);
     callback change-volume(float);
+    // Runs on a television, with a remote control.
+    in property <bool> television;
+    callback open-options();
+    // Without its last letter.
+    pure callback shorten(string) -> string;
+    // To the next control, or to the one before.
+    callback move-focus(bool);
+    // Covers everything else, which must not take the highlight then.
+    property <bool> form-open: settings-open || setup-page != SetupPage.none;
+
+    public function search-channels() {
+        open-search();
+    }
 
     public function focus-keys() {
         keys.focus();
@@ -383,7 +523,7 @@ export component MainWindow inherits Window {
                     root.menu-selected = min(root.menu.length - 1, root.menu-selected + 1);
                 } else if event.text == Key.Return {
                     root.choose-menu(root.menu-selected);
-                } else if event.text == Key.Escape || event.text == Key.Backspace || event.text == Key.Back || event.text == "a" || event.text == "t" {
+                } else if event.text == Key.Escape || event.text == Key.Backspace || event.text == Key.Back || event.text == Key.Menu || event.text == "a" || event.text == "t" {
                     root.menu-open = false;
                 }
                 return accept;
@@ -440,6 +580,8 @@ export component MainWindow inherits Window {
                 root.open-search();
             } else if event.text == "b" {
                 root.toggle-favourite(root.panel ? root.selected : -1);
+            } else if event.text == Key.Menu {
+                root.open-options();
             } else if event.text == "s" {
                 root.settings-open = true;
             } else if event.text == "f" || event.text == Key.F11 {
@@ -482,12 +624,18 @@ export component MainWindow inherits Window {
                 root.select(0);
             } else if event.text == Key.End {
                 root.select(root.channels.length - 1);
-            } else if event.text == Key.LeftArrow && root.panel {
-                root.change-bouquet(-1);
+            } else if event.text == Key.LeftArrow {
+                if root.panel { root.change-bouquet(-1); } else { root.panel = true; }
             } else if event.text == Key.RightArrow && root.panel {
                 root.change-bouquet(1);
             } else if event.text == Key.Return {
-                if root.panel { root.tune(root.selected); } else { root.panel = true; }
+                if root.panel {
+                    root.tune(root.selected);
+                } else if root.television {
+                    root.open-options();
+                } else {
+                    root.panel = true;
+                }
             } else {
                 return reject;
             }
@@ -496,7 +644,7 @@ export component MainWindow inherits Window {
     }
 
     grid-panel := Rectangle {
-        visible: root.connected && root.grid-open;
+        visible: root.connected && root.grid-open && !root.form-open;
         property <length> names: min(200px, root.width * 0.25);
         property <length> across: self.width - self.names - 12px;
         // Clicking outside the grid itself goes back to the picture.
@@ -528,16 +676,17 @@ export component MainWindow inherits Window {
             background: #10141c;
             TouchArea { }
             VerticalLayout {
+                // A remote control cannot reach the buttons.
                 HorizontalLayout {
                     padding: 8px;
                     spacing: 6px;
-                    Button { text: "‹"; clicked => { root.grid-change-bouquet(-1); keys.focus(); } }
-                    Button { text: "›"; clicked => { root.grid-change-bouquet(1); keys.focus(); } }
+                    if !root.television: Button { text: "‹"; clicked => { root.grid-change-bouquet(-1); keys.focus(); } }
+                    if !root.television: Button { text: "›"; clicked => { root.grid-change-bouquet(1); keys.focus(); } }
                     Label { text: root.bouquet; font-size: 18px; font-weight: 700; horizontal-stretch: 1; }
-                    Button { text: "Earlier"; clicked => { root.grid-skip(-2); keys.focus(); } }
-                    Button { text: "Now"; clicked => { root.grid-go-to-now(); keys.focus(); } }
-                    Button { text: "Later"; clicked => { root.grid-skip(2); keys.focus(); } }
-                    Button { text: "Next day"; clicked => { root.grid-skip(24); keys.focus(); } }
+                    if !root.television: Button { text: "Earlier"; clicked => { root.grid-skip(-2); keys.focus(); } }
+                    if !root.television: Button { text: "Now"; clicked => { root.grid-go-to-now(); keys.focus(); } }
+                    if !root.television: Button { text: "Later"; clicked => { root.grid-skip(2); keys.focus(); } }
+                    if !root.television: Button { text: "Next day"; clicked => { root.grid-skip(24); keys.focus(); } }
                 }
                 Rectangle {
                     height: 26px;
@@ -655,7 +804,7 @@ export component MainWindow inherits Window {
     }
 
     side := Rectangle {
-        visible: root.connected && root.panel;
+        visible: root.connected && root.panel && !root.form-open;
         x: 0;
         width: min(root.width, 440px);
         background: Theme.panel;
@@ -698,18 +847,16 @@ export component MainWindow inherits Window {
                             star := TouchArea {
                                 clicked => { root.toggle-favourite(index); keys.focus(); }
                             }
-                            Text {
-                                text: channel.favourite ? "★" : "☆";
-                                color: channel.favourite ? #ffc93c : Theme.dim;
+                            Star {
+                                colorize: channel.favourite ? #ffc93c : Theme.dim;
                                 visible: channel.favourite || star.has-hover || index == root.selected;
-                                font-size: 20px;
                             }
                         }
                     }
                 }
             }
             if root.channels.length == 0: Text {
-                text: "No favourites yet. Select a channel in another bouquet and press B to add it here.";
+                text: "No favourites yet. Select a channel in another bouquet and press B to add it here, or watch it and choose Favourite from the options.";
                 color: Theme.dim;
                 font-size: 15px;
                 wrap: word-wrap;
@@ -718,7 +865,7 @@ export component MainWindow inherits Window {
                 Label { text: root.totals; color: Theme.dim; font-size: 13px; horizontal-stretch: 1; }
                 Label { text: root.clock; color: Theme.dim; font-size: 13px; }
             }
-            HorizontalLayout {
+            if !root.television: HorizontalLayout {
                 Button { text: "Guide"; clicked => { root.open-grid(); keys.focus(); } }
                 Rectangle { width: 6px; }
                 Button { text: "Search"; clicked => { root.open-search(); } }
@@ -760,7 +907,7 @@ export component MainWindow inherits Window {
     }
 
     if root.connected && root.search-open: Rectangle {
-        width: min(root.width - 40px, 560px);
+        width: min(root.width - 40px, root.television ? 780px : 560px);
         height: min(root.height - 40px, 560px);
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
@@ -773,8 +920,67 @@ export component MainWindow inherits Window {
             keys.focus();
         }
         function choose(index: int) {
-            root.choose-result(index);
-            keys.focus();
+            if root.results.length > 0 {
+                root.choose-result(index);
+                keys.focus();
+            }
+        }
+        // The letters are for remote controls. They have the ring until it
+        // moves to the results.
+        property <bool> on-letters: root.television;
+        property <int> letter;
+        function type(text: string) {
+            field.text = text;
+            root.search(text);
+            found.content-y = 0;
+        }
+        function erase() {
+            type(root.shorten(field.text));
+        }
+        function press-letter(index: int) {
+            if index == Letters.delete {
+                erase();
+            } else if index == Letters.clear {
+                type("");
+            } else {
+                type(field.text + Letters.all[index]);
+            }
+        }
+        function move-ring(event: KeyEvent) -> EventResult {
+            if event.text == Key.LeftArrow {
+                if !on-letters {
+                    on-letters = true;
+                } else if letter >= Letters.delete {
+                    letter = Letters.delete;
+                } else if mod(letter, Letters.across) > 0 {
+                    letter -= 1;
+                }
+            } else if event.text == Key.RightArrow {
+                if on-letters && letter == Letters.delete {
+                    letter = Letters.clear;
+                } else if on-letters && letter < Letters.delete && mod(letter, Letters.across) < Letters.across - 1 {
+                    letter += 1;
+                } else if root.results.length > 0 {
+                    on-letters = false;
+                }
+            } else if on-letters && event.text == Key.UpArrow {
+                if letter >= Letters.delete {
+                    letter = Letters.delete - Letters.across + (letter - Letters.delete) * 3;
+                } else if letter >= Letters.across {
+                    letter -= Letters.across;
+                }
+            } else if on-letters && event.text == Key.DownArrow {
+                if letter + Letters.across < Letters.delete {
+                    letter += Letters.across;
+                } else if letter < Letters.delete {
+                    letter = mod(letter, Letters.across) < 3 ? Letters.delete : Letters.clear;
+                }
+            } else if on-letters && event.text == Key.Return {
+                press-letter(letter);
+            } else {
+                return reject;
+            }
+            accept
         }
         function select-result(index: int) {
             if root.results.length > 0 {
@@ -790,6 +996,9 @@ export component MainWindow inherits Window {
         FocusScope {
             // Taken before the text field, which keeps the other keys.
             capture-key-pressed(event) => {
+                if root.television && move-ring(event) == EventResult.accept {
+                    return accept;
+                }
                 if event.text == Key.Escape {
                     close();
                 } else if event.text == Key.UpArrow {
@@ -810,6 +1019,7 @@ export component MainWindow inherits Window {
                 spacing: 10px;
                 field := LineEdit {
                     placeholder-text: "Search all channels";
+                    vertical-stretch: 0;
                     font-size: 18px;
                     init => { self.focus(); }
                     edited(text) => {
@@ -818,24 +1028,50 @@ export component MainWindow inherits Window {
                     }
                     accepted => { choose(root.result-selected); }
                 }
-                if root.results.length == 0: Text {
-                    text: field.text == "" ? "Type part of a channel's name." : "No channel matches.";
-                    color: Theme.dim;
-                    font-size: 15px;
-                }
-                found := ListView {
+                HorizontalLayout {
                     vertical-stretch: 1;
-                    for result[index] in root.results: Row {
-                        selected: index == root.result-selected;
-                        clicked => { choose(index); }
-                        HorizontalLayout {
-                            padding: 10px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Label { text: result.name; font-size: 16px; font-weight: 600; }
-                                Label { text: result.bouquet; font-size: 13px; color: index == root.result-selected ? Theme.text : Theme.dim; }
+                    spacing: 16px;
+                    if root.television: VerticalLayout {
+                        width: 264px;
+                        spacing: 4px;
+                        alignment: start;
+                        for row in Letters.down: HorizontalLayout {
+                            spacing: 4px;
+                            for column in Letters.across: LetterKey {
+                                property <int> index: row * Letters.across + column;
+                                text: Letters.all[self.index];
+                                selected: on-letters && letter == self.index;
+                                clicked => { press-letter(self.index); }
                             }
-                            Label { text: result.favourite ? "★" : ""; color: #ffc93c; font-size: 20px; }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            LetterKey { text: "Delete"; selected: on-letters && letter == Letters.delete; clicked => { erase(); } }
+                            LetterKey { text: "Clear"; selected: on-letters && letter == Letters.clear; clicked => { type(""); } }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        if root.results.length == 0: Text {
+                            text: field.text == "" ? "Type part of a channel's name." : "No channel matches.";
+                            color: Theme.dim;
+                            font-size: 15px;
+                        }
+                        found := ListView {
+                            vertical-stretch: 1;
+                            for result[index] in root.results: Row {
+                                selected: index == root.result-selected && !on-letters;
+                                clicked => { choose(index); }
+                                HorizontalLayout {
+                                    padding: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        Label { text: result.name; font-size: 16px; font-weight: 600; }
+                                        Label { text: result.bouquet; font-size: 13px; color: index == root.result-selected ? Theme.text : Theme.dim; }
+                                    }
+                                    if result.favourite: Star { colorize: #ffc93c; }
+                                }
+                            }
                         }
                     }
                 }
@@ -845,7 +1081,7 @@ export component MainWindow inherits Window {
 
     if root.connected && root.menu-open: Rectangle {
         width: min(root.width - 40px, 420px);
-        height: min(root.height - 40px, 68px + root.menu.length * Theme.row);
+        height: min(root.height - 20px, 68px + root.menu.length * Theme.row);
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         border-radius: 10px;
@@ -855,8 +1091,16 @@ export component MainWindow inherits Window {
             padding: 12px;
             spacing: 8px;
             Label { text: root.menu-title; font-size: 18px; font-weight: 700; height: 36px; }
-            ListView {
+            entries := ListView {
                 vertical-stretch: 1;
+                property <int> selected: root.menu-selected;
+                changed selected => {
+                    if self.selected * Theme.row < -self.content-y {
+                        self.content-y = -self.selected * Theme.row;
+                    } else if (self.selected + 1) * Theme.row > self.visible-height - self.content-y {
+                        self.content-y = self.visible-height - (self.selected + 1) * Theme.row;
+                    }
+                }
                 for entry[index] in root.menu: Row {
                     selected: index == root.menu-selected;
                     clicked => { root.choose-menu(index); keys.focus(); }
@@ -882,9 +1126,14 @@ export component MainWindow inherits Window {
         border-radius: 10px;
         background: #171c26;
         TouchArea { }
-        FocusScope {
+        Form {
             init => { self.focus(); }
+            move-focus(on) => { root.move-focus(on); }
             key-pressed(event) => {
+                if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                    root.move-focus(event.text == Key.RightArrow);
+                    return accept;
+                }
                 if event.text == Key.Escape || event.text == Key.Back {
                     root.settings-open = false;
                     keys.focus();
@@ -892,7 +1141,7 @@ export component MainWindow inherits Window {
                 }
                 reject
             }
-            ScrollView {
+            Page {
                 content := VerticalLayout {
                     width: parent.width;
                     padding: 24px;
@@ -905,7 +1154,7 @@ export component MainWindow inherits Window {
                             Label { text: "Receiver"; font-size: 15px; }
                             Label { text: root.receiver; color: Theme.dim; font-size: 13px; }
                         }
-                        Button { text: "Change"; clicked => { root.change-receiver(); } }
+                        Push { text: "Change"; clicked => { root.change-receiver(); } }
                     }
                     LanguageSettings {
                         languages: root.languages;
@@ -921,7 +1170,7 @@ export component MainWindow inherits Window {
                         stretch <=> root.stretch;
                         changed => { root.settings-changed(); }
                     }
-                    Button {
+                    Push {
                         text: "Done";
                         primary: true;
                         clicked => {
@@ -938,9 +1187,20 @@ export component MainWindow inherits Window {
     if root.setup-page != SetupPage.none: Rectangle {
         background: root.connected && root.receiver != "" && root.setup-page == SetupPage.receiver ? #000000c0 : #0b0e14;
         TouchArea { }
-        FocusScope {
+        Form {
             init => { self.focus(); }
+            // The highlighted control goes away with its page, or cannot be used
+            // while connecting. Without this, keys would go nowhere.
+            property <SetupPage> page-shown: root.setup-page;
+            property <bool> waiting: root.connecting;
+            changed page-shown => { self.focus(); }
+            changed waiting => { self.focus(); }
+            move-focus(on) => { root.move-focus(on); }
             key-pressed(event) => {
+                if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                    root.move-focus(event.text == Key.RightArrow);
+                    return accept;
+                }
                 if event.text == Key.Escape && root.setup-page == SetupPage.receiver {
                     root.cancel-connect();
                     return accept;
@@ -954,7 +1214,7 @@ export component MainWindow inherits Window {
                 y: (root.height - self.height) / 2;
                 border-radius: 10px;
                 background: #171c26;
-                ScrollView {
+                Page {
                     page := VerticalLayout {
                         width: parent.width;
                         padding: 24px;
@@ -976,13 +1236,13 @@ export component MainWindow inherits Window {
                                     font-size: 15px;
                                     horizontal-stretch: 1;
                                 }
-                                Button {
+                                Push {
                                     text: "Search again";
                                     enabled: !root.searching;
                                     clicked => { root.find-receivers(); }
                                 }
                             }
-                            for receiver in root.found: Button {
+                            for receiver in root.found: Push {
                                 text: receiver.name + "  ·  " + receiver.address;
                                 enabled: !root.connecting;
                                 clicked => {
@@ -995,13 +1255,13 @@ export component MainWindow inherits Window {
                                 }
                             }
                             Label { text: "Address"; font-size: 15px; }
-                            LineEdit {
+                            Field {
                                 text <=> root.address;
                                 placeholder-text: "192.168.1.10";
                                 enabled: !root.connecting;
                                 accepted => { root.connect(); }
                             }
-                            CheckBox {
+                            Tick {
                                 text: "Password and port";
                                 checked <=> root.more-options;
                             }
@@ -1010,7 +1270,7 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 10px;
                                     Label { text: "User name"; font-size: 14px; width: 110px; vertical-alignment: center; }
-                                    LineEdit {
+                                    Field {
                                         text <=> root.user;
                                         placeholder-text: "root";
                                         enabled: !root.connecting;
@@ -1020,7 +1280,7 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 10px;
                                     Label { text: "Password"; font-size: 14px; width: 110px; vertical-alignment: center; }
-                                    LineEdit {
+                                    Field {
                                         text <=> root.password;
                                         input-type: InputType.password;
                                         enabled: !root.connecting;
@@ -1030,7 +1290,7 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 10px;
                                     Label { text: "Stream port"; font-size: 14px; width: 110px; vertical-alignment: center; }
-                                    LineEdit {
+                                    Field {
                                         text <=> root.stream-port;
                                         placeholder-text: "8001";
                                         enabled: !root.connecting;
@@ -1052,11 +1312,11 @@ export component MainWindow inherits Window {
                             }
                             HorizontalLayout {
                                 spacing: 10px;
-                                if root.connected: Button {
+                                if root.connected: Push {
                                     text: "Cancel";
                                     clicked => { root.cancel-connect(); }
                                 }
-                                Button {
+                                Push {
                                     text: root.connecting ? "Connecting…" : "Connect";
                                     primary: true;
                                     enabled: !root.connecting && root.address != "";
@@ -1085,8 +1345,8 @@ export component MainWindow inherits Window {
                             }
                             HorizontalLayout {
                                 spacing: 10px;
-                                Button { text: "Back"; clicked => { root.change-receiver(); } }
-                                Button {
+                                Push { text: "Back"; clicked => { root.change-receiver(); } }
+                                Push {
                                     text: "Next";
                                     primary: true;
                                     horizontal-stretch: 1;
@@ -1105,15 +1365,15 @@ export component MainWindow inherits Window {
                                 changed => { root.settings-changed(); }
                             }
                             Text {
-                                text: "You can change all of this later. Press S for the settings and G for the programme guide.";
+                                text: root.television ? "You can change all of this later. Press OK while watching for the settings, the programme guide and more." : "You can change all of this later. Press S for the settings and G for the programme guide.";
                                 color: Theme.dim;
                                 font-size: 14px;
                                 wrap: word-wrap;
                             }
                             HorizontalLayout {
                                 spacing: 10px;
-                                Button { text: "Back"; clicked => { root.setup-page = SetupPage.languages; } }
-                                Button {
+                                Push { text: "Back"; clicked => { root.setup-page = SetupPage.languages; } }
+                                Push {
                                     text: "Start watching";
                                     primary: true;
                                     horizontal-stretch: 1;

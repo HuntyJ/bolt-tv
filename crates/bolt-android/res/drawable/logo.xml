@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- assets/logo.svg without its background, small enough for icons of any shape. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.72" android:scaleY="0.72">
+        <path android:pathData="M25 27 H83 A9 9 0 0 1 92 36 V68 A9 9 0 0 1 83 77 H25 A9 9 0 0 1 16 68 V36 A9 9 0 0 1 25 27 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="16" android:startY="27"
+                    android:endX="92" android:endY="77"
+                    android:startColor="#4d8dff" android:endColor="#1c49d8" />
+            </aapt:attr>
+        </path>
+        <path android:pathData="M36 87 H72" android:strokeColor="#4d8dff"
+            android:strokeWidth="6" android:strokeLineCap="round" />
+        <path android:pathData="M63 14 L31 58 L48 58 L41 94 L77 46 L58 46 Z"
+            android:strokeColor="@color/background" android:strokeWidth="9" android:strokeLineJoin="round" />
+        <path android:pathData="M63 14 L31 58 L48 58 L41 94 L77 46 L58 46 Z"
+            android:fillColor="#fff" android:strokeColor="#fff"
+            android:strokeWidth="2" android:strokeLineJoin="round" />
+    </group>
+</vector>

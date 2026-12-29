@@ -456,6 +456,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bolt-android"
+version = "0.1.0"
+dependencies = [
+ "android-activity",
+ "bolt-app",
+ "i-slint-core",
+ "i-slint-renderer-femtovg",
+ "ndk",
+ "raw-window-handle",
+ "slint",
+]
+
+[[package]]
 name = "bolt-app"
 version = "0.1.0"
 dependencies = [
@@ -491,6 +504,7 @@ dependencies = [
  "bytemuck",
  "cpal",
  "filmcraft-mpeg2v",
+ "ndk",
  "oxideav-ac3",
  "oxideav-core",
  "pixelforge",

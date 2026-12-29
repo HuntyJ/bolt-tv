@@ -6,6 +6,8 @@ use crate::shape::Bits;
 /// What a sequence parameter set says about showing its pictures.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Sequence {
+    /// Width and height of a picture.
+    pub size: (u32, u32),
     /// Width over height of one sample.
     pub sample: Option<(u32, u32)>,
     /// Code points for the transfer curve and the colour matrix.
@@ -28,12 +30,14 @@ pub fn sequence(sps: &[u8]) -> Option<Sequence> {
     if r.ue()? == 3 {
         r.bits(1)?;
     }
-    r.ue()?; // Width and height.
-    r.ue()?;
+    let mut size = (r.ue()?, r.ue()?);
     if r.flag()? {
-        for _ in 0..4 {
-            r.ue()?; // Cropping.
-        }
+        // Counted in colour samples, of which 4:2:0 has half as many.
+        let (left, right, top, bottom) = (r.ue()?, r.ue()?, r.ue()?, r.ue()?);
+        let cut = |length: u32, a: u32, b: u32| {
+            length.saturating_sub(a.saturating_add(b).saturating_mul(2))
+        };
+        size = (cut(size.0, left, right), cut(size.1, top, bottom));
     }
     r.ue()?; // Bit depths.
     r.ue()?;
@@ -59,7 +63,10 @@ pub fn sequence(sps: &[u8]) -> Option<Sequence> {
         }
     }
     r.bits(2)?;
-    let mut sequence = Sequence::default();
+    let mut sequence = Sequence {
+        size,
+        ..Sequence::default()
+    };
     if !r.flag()? {
         return Some(sequence);
     }

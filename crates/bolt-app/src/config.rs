@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -73,8 +74,20 @@ impl Default for Config {
     }
 }
 
+static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keeps the settings in this folder, instead of where the system has them.
+pub fn set_folder(folder: PathBuf) {
+    // Only the first call counts.
+    let _ = FOLDER.set(folder);
+}
+
 fn path() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("bolt-tv").join("config.json"))
+    let folder = match FOLDER.get() {
+        Some(folder) => folder.clone(),
+        None => dirs::config_dir()?.join("bolt-tv"),
+    };
+    Some(folder.join("config.json"))
 }
 
 impl Config {

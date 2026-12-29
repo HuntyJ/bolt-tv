@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="" width="96">
+
 # Bolt TV
 
 A lightweight desktop app for watching live TV from an Enigma2 satellite or cable receiver on your home network.
@@ -6,7 +8,7 @@ Bolt TV is written in Rust. Video and audio are decoded in Rust too, without FFm
 
 ## Status
 
-Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma H11S running openATV 7.6. It also works on Windows with a real receiver. The macOS version has passed automatic checks, but has not been tried with a real receiver yet. Android and iOS may follow.
+Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma H11S running openATV 7.6. It also works on Windows with a real receiver. The macOS version has passed automatic checks, but has not been tried with a real receiver yet. An [Android version](#android) for televisions is in progress. iOS may follow.
 
 What works:
 
@@ -61,6 +63,21 @@ Building for your own processor helps then. The result may not start on an older
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p bolt-app
 ```
+
+### Android
+
+The Android version is unfinished and not part of the releases yet. It is made for televisions and streaming sticks with Android 8 or later, and has been tried on an NVIDIA Shield TV and a Fire TV Stick (3rd generation). On the Fire TV Stick the picture is still choppy.
+
+Building it needs an Android SDK with a platform, build tools and an NDK, and a JDK:
+
+```sh
+rustup target add armv7-linux-androideabi aarch64-linux-android
+export ANDROID_HOME=~/Android/Sdk JAVA_HOME=/path/to/jdk
+crates/bolt-android/android.sh bolt-tv.apk armv7-linux-androideabi aarch64-linux-android
+adb install bolt-tv.apk
+```
+
+On a remote control, the middle button opens the options while you watch, Left opens the channel list, and Up and Down change the channel. Addresses and passwords cannot be entered with a remote control yet, so the receiver has to be one that the search finds.
 
 ## Using it
 
@@ -134,7 +151,8 @@ A receiver with one tuner may be unable to stream while its television is showin
 | --- | --- |
 | `bolt-enigma2` | Talks to the receiver: channels, guide, streams and standby |
 | `bolt-media` | Reads the transport stream, decodes it, and keeps picture and sound together |
-| `bolt-app` | The desktop interface, built with [Slint](https://slint.dev) |
+| `bolt-app` | The interface, built with [Slint](https://slint.dev), and the desktop app |
+| `bolt-android` | Runs the interface on Android |
 
 Run the tests with `cargo test --workspace`. They do not need a receiver.
 

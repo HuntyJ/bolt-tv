@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use rust_h264::nal::{self as avc, NalUnitType, parse_sps_info};
 use rust_h264::threading::ThreadedDecoder;
 
-use crate::gpu;
+use crate::gpu::{self, Card};
 use crate::hevc::{self, Messages, Sequence};
 use crate::shape;
 use crate::ts::Codec;
@@ -266,7 +266,69 @@ impl Start {
     }
 }
 
+/// Hands a stream to the graphics card for as long as that works.
+struct Helper {
+    codec: Codec,
+    card: Option<Box<dyn Card>>,
+    /// Whether the graphics card may still be of use on this channel.
+    try_card: bool,
+    errors: u64,
+}
+
+impl Helper {
+    fn new(codec: Codec) -> Self {
+        Self {
+            codec,
+            card: None,
+            try_card: true,
+            errors: 0,
+        }
+    }
+
+    /// Decides at the first starting point whether to use the graphics card.
+    fn choose(&mut self, size: (u32, u32)) {
+        if self.try_card && self.card.is_none() {
+            self.card = gpu::open(self.codec, size);
+            self.try_card = self.card.is_some();
+        }
+    }
+
+    /// Returns `None` if the processor has to decode this. After a failure it
+    /// also has to, from the next starting point on.
+    fn decode(
+        &mut self,
+        data: &[u8],
+        pts: Option<i64>,
+        size: (u32, u32),
+    ) -> Option<(Vec<gpu::Picture>, Result<(), gpu::GivenUp>)> {
+        let mut pictures = Vec::new();
+        let result = self.card.as_mut()?.decode(data, pts, size, &mut pictures);
+        if result.is_err() {
+            self.errors = self.errors();
+            (self.card, self.try_card) = (None, false);
+        }
+        Some((pictures, result))
+    }
+
+    /// Decoding can only go on at a starting point after this.
+    fn finish(&mut self) -> Vec<gpu::Picture> {
+        let mut pictures = Vec::new();
+        self.errors = self.errors();
+        if let Some(mut card) = self.card.take() {
+            card.finish(&mut pictures);
+        }
+        pictures
+    }
+
+    fn errors(&self) -> u64 {
+        self.errors + self.card.as_ref().map_or(0, |card| card.errors())
+    }
+}
+
 struct H264 {
+    helper: Helper,
+    /// Width and height, once a sequence header came.
+    size: (u32, u32),
     decoder: ThreadedDecoder,
     timestamps: Timestamps,
     start: Start,
@@ -279,6 +341,8 @@ struct H264 {
 impl H264 {
     fn new(threads: usize) -> Self {
         Self {
+            helper: Helper::new(Codec::H264),
+            size: (0, 0),
             decoder: ThreadedDecoder::new(threads),
             timestamps: Timestamps::default(),
             start: Start::default(),
@@ -291,20 +355,30 @@ impl H264 {
 
     fn emit(&mut self, frames: Vec<rust_h264::decoder::Frame>, out: &mut Vec<Frame>) {
         for f in frames {
-            let pts = self.timestamps.pop(f.pic_order_cnt);
-            if self.start.shows(pts) {
-                out.push(Frame {
-                    width: f.width,
-                    height: f.height,
-                    planes: [f.y, f.u, f.v].map(Samples::Bytes),
-                    bit_depth: f.bit_depth,
-                    colour: Colour::usual(f.height),
-                    interlaced: self.interlaced,
-                    lower_first: false,
-                    aspect: self.aspect,
-                    pts,
-                });
-            }
+            let picture = gpu::Picture {
+                width: f.width,
+                height: f.height,
+                planes: [f.y, f.u, f.v].map(Samples::Bytes),
+                bit_depth: f.bit_depth,
+                pts: self.timestamps.pop(f.pic_order_cnt),
+            };
+            self.show(picture, out);
+        }
+    }
+
+    fn show(&self, f: gpu::Picture, out: &mut Vec<Frame>) {
+        if self.start.shows(f.pts) {
+            out.push(Frame {
+                width: f.width,
+                height: f.height,
+                planes: f.planes,
+                bit_depth: f.bit_depth,
+                colour: Colour::usual(f.height),
+                interlaced: self.interlaced,
+                lower_first: false,
+                aspect: self.aspect,
+                pts: f.pts,
+            });
         }
     }
 }
@@ -342,10 +416,23 @@ impl VideoDecoder for H264 {
         }
         for sps in nals.iter().filter(|n| n.nal_unit_type == NalUnitType::Sps) {
             if let Ok(info) = parse_sps_info(sps) {
+                self.size = (info.width, info.height);
                 self.interlaced = !info.progressive;
                 self.aspect = shape::h264_sample(&sps.rbsp)
                     .and_then(|sample| shape::aspect((info.width, info.height), sample));
             }
+        }
+        self.helper.choose(self.size);
+        if let Some((pictures, result)) = self.helper.decode(data, pts, self.size) {
+            for picture in pictures {
+                self.show(picture, out);
+            }
+            if result.is_err() {
+                self.start = Start::default();
+                // This may well be a starting point itself.
+                self.decode(data, pts, out);
+            }
+            return;
         }
         if let Some(pts) = pts
             && !self.fields.is_second(self.interlaced, pts)
@@ -364,12 +451,23 @@ impl VideoDecoder for H264 {
     }
 
     fn flush(&mut self, out: &mut Vec<Frame>) {
+        let restarts = self.on_graphics_card();
+        for picture in self.helper.finish() {
+            self.show(picture, out);
+        }
+        if restarts {
+            self.start = Start::default();
+        }
         let frames = self.decoder.flush();
         self.emit(frames, out);
     }
 
     fn errors(&self) -> u64 {
-        self.errors
+        self.errors + self.helper.errors()
+    }
+
+    fn on_graphics_card(&self) -> bool {
+        self.helper.card.is_some()
     }
 }
 
@@ -397,7 +495,7 @@ enum Engine {
     /// Chosen once there is a picture to start with.
     None,
     Processor(Box<rust_h265::Decoder>),
-    Card(Box<gpu::Hevc>),
+    Card(Box<dyn Card>),
 }
 
 impl Hevc {
@@ -421,11 +519,11 @@ impl Hevc {
     /// card is only possible at a key picture.
     fn choose_engine(&mut self, key: bool, pts: Option<i64>, out: &mut Vec<Frame>) {
         if self.try_card && key && !self.on_graphics_card() {
-            if let Some(card) = gpu::Hevc::open() {
+            if let Some(card) = gpu::open(Codec::Hevc, self.sequence.size) {
                 self.flush(out);
                 self.start = Start::default();
                 self.start.accept(true, pts);
-                self.engine = Engine::Card(Box::new(card));
+                self.engine = Engine::Card(card);
                 return;
             }
             self.try_card = false;
@@ -656,7 +754,7 @@ impl VideoDecoder for Hevc {
             return;
         };
         let mut pictures = Vec::new();
-        let result = card.decode(data, pts, &mut pictures);
+        let result = card.decode(data, pts, self.sequence.size, &mut pictures);
         for picture in pictures {
             self.emit(picture, out);
         }
@@ -721,13 +819,72 @@ fn is_unneeded(data: &[u8]) -> bool {
         .is_some_and(|kind| kind < 16 && kind % 2 == 0)
 }
 
-#[derive(Default)]
 struct Mpeg2 {
+    helper: Helper,
+    /// What the headers say, for pictures from the graphics card.
+    info: Option<filmcraft_mpeg2v::SequenceInfo>,
+    scans: Scans,
     decoder: filmcraft_mpeg2v::Decoder,
     start: Start,
     /// When the next frame is due if the stream does not say.
     next: Option<i64>,
     errors: u64,
+}
+
+/// How the lines of a picture belong together in time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Scan {
+    interlaced: bool,
+    lower_first: bool,
+    /// The first field is shown once more at the end.
+    extra_field: bool,
+}
+
+/// Remembers how each picture is to be shown while it is being decoded.
+#[derive(Default)]
+struct Scans {
+    waiting: BTreeMap<i64, Scan>,
+    last: Scan,
+}
+
+impl Scans {
+    /// Notes what the headers in an access unit say.
+    fn read(&mut self, data: &[u8], pts: Option<i64>) {
+        let unit = filmcraft_mpeg2v::scan_access_unit(data);
+        let Some((_, Some(coding))) = unit.pictures.first() else {
+            return;
+        };
+        self.last = Scan {
+            interlaced: !coding.progressive_frame,
+            lower_first: !coding.progressive_frame && !coding.top_field_first,
+            extra_field: coding.repeat_first_field,
+        };
+        if let Some(pts) = pts {
+            self.waiting.insert(pts, self.last);
+        }
+        while self.waiting.len() > 64 {
+            self.waiting.pop_first();
+        }
+    }
+
+    fn take(&mut self, pts: Option<i64>) -> Scan {
+        pts.and_then(|pts| self.waiting.remove(&pts))
+            .unwrap_or(self.last)
+    }
+}
+
+impl Default for Mpeg2 {
+    fn default() -> Self {
+        Self {
+            helper: Helper::new(Codec::Mpeg2Video),
+            info: None,
+            scans: Scans::default(),
+            decoder: filmcraft_mpeg2v::Decoder::default(),
+            start: Start::default(),
+            next: None,
+            errors: 0,
+        }
+    }
 }
 
 impl Mpeg2 {
@@ -753,26 +910,64 @@ impl Mpeg2 {
 
     fn emit(&mut self, pictures: Vec<filmcraft_mpeg2v::Picture>, out: &mut Vec<Frame>) {
         for p in pictures {
-            let pts = self.time(p.pts, p.info.frame_rate, p.repeat_first_field);
-            if p.chroma != filmcraft_mpeg2v::ChromaFormat::Yuv420 || !self.start.shows(pts) {
-                continue;
-            }
-            let aspect = p.info.dar.unwrap_or((
-                p.width.saturating_mul(p.info.sar.0),
-                p.height.saturating_mul(p.info.sar.1),
-            ));
-            out.push(Frame {
-                width: p.width,
-                height: p.height,
-                bit_depth: 8,
+            let scan = Scan {
                 interlaced: !p.progressive_frame,
                 lower_first: !p.progressive_frame && !p.top_field_first,
-                aspect: (aspect.0 > 0 && aspect.1 > 0).then_some(aspect.0 as f32 / aspect.1 as f32),
-                pts,
+                extra_field: p.repeat_first_field,
+            };
+            let picture = gpu::Picture {
+                width: p.width,
+                height: p.height,
                 planes: [p.y, p.cb, p.cr].map(Samples::Bytes),
-                colour: Colour::usual(p.height),
-            });
+                bit_depth: 8,
+                pts: Some(p.pts),
+            };
+            if p.chroma == filmcraft_mpeg2v::ChromaFormat::Yuv420 {
+                self.show(picture, scan, &p.info, out);
+            }
         }
+    }
+
+    fn emit_from_card(&mut self, pictures: Vec<gpu::Picture>, out: &mut Vec<Frame>) {
+        let Some(info) = self.info.clone() else {
+            return;
+        };
+        for picture in pictures {
+            let scan = self.scans.take(picture.pts);
+            self.show(picture, scan, &info, out);
+        }
+    }
+
+    fn show(
+        &mut self,
+        p: gpu::Picture,
+        scan: Scan,
+        info: &filmcraft_mpeg2v::SequenceInfo,
+        out: &mut Vec<Frame>,
+    ) {
+        let pts = self.time(
+            p.pts.unwrap_or(Self::NONE),
+            info.frame_rate,
+            scan.extra_field,
+        );
+        if !self.start.shows(pts) {
+            return;
+        }
+        let aspect = info.dar.unwrap_or((
+            p.width.saturating_mul(info.sar.0),
+            p.height.saturating_mul(info.sar.1),
+        ));
+        out.push(Frame {
+            width: p.width,
+            height: p.height,
+            bit_depth: p.bit_depth,
+            interlaced: scan.interlaced,
+            lower_first: scan.lower_first,
+            aspect: (aspect.0 > 0 && aspect.1 > 0).then_some(aspect.0 as f32 / aspect.1 as f32),
+            pts,
+            planes: p.planes,
+            colour: Colour::usual(p.height),
+        });
     }
 }
 
@@ -783,6 +978,25 @@ impl VideoDecoder for Mpeg2 {
         if !self.start.accept(key, pts) {
             return;
         }
+        if key && let Some(info) = filmcraft_mpeg2v::probe(data) {
+            if info.mpeg2 && info.chroma == filmcraft_mpeg2v::ChromaFormat::Yuv420 {
+                self.helper.choose((info.width, info.height));
+            }
+            self.info = Some(info);
+        }
+        if self.on_graphics_card() {
+            self.scans.read(data, pts);
+        }
+        let size = self.info.as_ref().map_or((0, 0), |i| (i.width, i.height));
+        if let Some((pictures, result)) = self.helper.decode(data, pts, size) {
+            self.emit_from_card(pictures, out);
+            if result.is_err() {
+                self.start = Start::default();
+                // This may well be a starting point itself.
+                self.decode(data, pts, out);
+            }
+            return;
+        }
         match self.decoder.decode(data, pts.unwrap_or(Self::NONE)) {
             Ok(pictures) => self.emit(pictures, out),
             Err(_) => self.errors += 1,
@@ -790,12 +1004,22 @@ impl VideoDecoder for Mpeg2 {
     }
 
     fn flush(&mut self, out: &mut Vec<Frame>) {
+        let restarts = self.on_graphics_card();
+        let pictures = self.helper.finish();
+        self.emit_from_card(pictures, out);
+        if restarts {
+            self.start = Start::default();
+        }
         let pictures = self.decoder.flush();
         self.emit(pictures, out);
     }
 
     fn errors(&self) -> u64 {
-        self.errors + self.decoder.errors() as u64
+        self.errors + self.helper.errors() + self.decoder.errors() as u64
+    }
+
+    fn on_graphics_card(&self) -> bool {
+        self.helper.card.is_some()
     }
 }
 
