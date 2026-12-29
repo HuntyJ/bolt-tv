@@ -1,0 +1,81 @@
+# Bolt TV
+
+A lightweight desktop app for watching live TV from an Enigma2 satellite or cable receiver on your home network.
+
+Bolt TV is written in Rust. Video and audio are decoded in Rust too, without FFmpeg or other C media libraries.
+
+## Status
+
+Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma H11S running openATV 7.6. Windows and macOS are planned but untested, and Android and iOS may follow.
+
+What works:
+
+- All the receiver's bouquets and channels, with the programme guide
+- H.264 video, including interlaced channels
+- MPEG, AAC and Dolby Digital sound
+- Preferred sound languages, plus a separate choice for each channel
+- Freeing the receiver's tuner when the television is using it
+
+What does not work yet:
+
+- MPEG-2 video, which many standard-definition channels use
+- Subtitles and teletext
+- HDR, and UHD (H.265) channels are untested
+- Channels the receiver sends still encrypted. Bolt TV does not decrypt anything.
+- Receivers that need a password
+
+## Building
+
+You need a recent stable [Rust](https://rustup.rs) (developed with 1.101). On Linux you also need `pkg-config` and the development files for ALSA and Fontconfig. On Debian or Ubuntu:
+
+```sh
+sudo apt install build-essential pkg-config libasound2-dev libfontconfig-dev
+```
+
+Then build and start the app:
+
+```sh
+cargo run --release -p bolt-app
+```
+
+Use a release build for watching: debug builds are slower.
+
+## Using it
+
+The receiver needs OpenWebif, which most Enigma2 images include, and streaming on port 8001. When Bolt TV first starts, enter the receiver's address, for example `192.168.1.10`.
+
+| Key | Action |
+| --- | --- |
+| Up / Down | Change channel, or move through the channel list when it is open |
+| Left / Right | Change bouquet in the channel list |
+| Enter | Open the channel list, or watch the selected channel |
+| Esc | Show or hide the channel list |
+| G | Programme guide |
+| A | Sound tracks for this channel |
+| + / - | Volume |
+| F or F11 | Full screen |
+| S | Settings |
+
+### Sound languages
+
+Choose a first and second language in Settings. To use something else on one channel, press **A** and pick a track. Bolt TV remembers it for that channel until you choose **Automatic**.
+
+Some broadcasters use private codes instead of a language. Sky Deutschland's `qae` and `qaf` can be chosen in Settings like any other language.
+
+### When the tuner is busy
+
+A receiver with one tuner may be unable to stream while its television is showing another channel. By default, Bolt TV then switches the receiver to standby, which turns off the television's picture. It never does this during a recording. You can turn it off in Settings.
+
+## Code layout
+
+| Crate | Purpose |
+| --- | --- |
+| `bolt-enigma2` | Talks to the receiver: channels, guide, streams and standby |
+| `bolt-media` | Reads the transport stream, decodes it, and keeps picture and sound together |
+| `bolt-app` | The desktop interface, built with [Slint](https://slint.dev) |
+
+Run the tests with `cargo test --workspace`. They do not need a receiver.
+
+## Licence
+
+Bolt TV is licensed under the [GNU General Public License, version 3 only](LICENSE).
