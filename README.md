@@ -11,8 +11,9 @@ Bolt TV is at an early stage. It is developed and tested on Linux with a Zgemma 
 What works:
 
 - All the receiver's bouquets and channels, with the programme guide
-- MPEG-2 (standard definition) and H.264 video, including interlaced channels
-- MPEG, AAC and Dolby Digital sound
+- MPEG-2 (standard definition), H.264 and H.265 video, including interlaced channels
+- 4K (UHD) channels on a fast computer, with HDR pictures converted for normal screens
+- MPEG, AAC, Dolby Digital and Dolby Digital Plus sound
 - Search, and a list of favourites
 - Preferred sound languages, plus a separate choice for each channel
 - Freeing the receiver's tuner when the television is using it
@@ -20,7 +21,8 @@ What works:
 What does not work yet:
 
 - Subtitles and teletext
-- HDR, and UHD (H.265) channels are untested
+- HDR output to HDR screens
+- Decoding on the graphics card
 - Channels the receiver sends still encrypted. Bolt TV does not decrypt anything.
 - Receivers that need a password
 
@@ -39,6 +41,16 @@ cargo run --release -p bolt-app
 ```
 
 Use a release build for watching: debug builds are slower.
+
+### 4K channels
+
+Bolt TV decodes 4K on the processor, which is demanding. A six-core Intel Core i7-8700K just about manages 50 pictures a second. When the computer cannot keep up, Bolt TV leaves out some pictures, so movement is less smooth but the sound stays in step.
+
+Building for your own processor helps. The result may not start on an older computer:
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo run --release -p bolt-app
+```
 
 ## Using it
 

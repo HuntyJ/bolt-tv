@@ -1,11 +1,12 @@
 //! Video decoding for broadcast codecs.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 
 use rust_h264::nal::{self as avc, NalUnitType, parse_sps_info};
 use rust_h264::threading::ThreadedDecoder;
 
+use crate::hevc::{self, Messages, Sequence};
 use crate::shape;
 use crate::ts::Codec;
 
@@ -13,9 +14,10 @@ use crate::ts::Codec;
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    /// 4:2:0 planes: one byte per sample, or two (little endian) above 8 bits.
-    pub planes: [Vec<u8>; 3],
+    /// 4:2:0 planes.
+    pub planes: [Samples; 3],
     pub bit_depth: u8,
+    pub colour: Colour,
     pub interlaced: bool,
     /// For interlaced video: the lower field comes first.
     pub lower_first: bool,
@@ -25,20 +27,102 @@ pub struct Frame {
     pub pts: Option<i64>,
 }
 
+/// One plane of a picture. Above 8 bits, each sample takes two bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Samples {
+    Bytes(Vec<u8>),
+    Words(Vec<u16>),
+}
+
+impl Samples {
+    /// The samples as they are laid out in memory.
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes(samples) => samples,
+            Self::Words(samples) => bytemuck::cast_slice(samples),
+        }
+    }
+}
+
+/// How samples turn into red, green and blue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Matrix {
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// How samples turn into brightness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Curve {
+    Standard,
+    /// High dynamic range with absolute brightness (HDR10).
+    Pq,
+    /// High dynamic range with relative brightness.
+    Hlg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Colour {
+    pub matrix: Matrix,
+    pub curve: Curve,
+}
+
+impl Colour {
+    /// What broadcasts of this height use unless they say otherwise.
+    pub fn usual(height: u32) -> Self {
+        let matrix = if height < 720 {
+            Matrix::Bt601
+        } else {
+            Matrix::Bt709
+        };
+        Self {
+            matrix,
+            curve: Curve::Standard,
+        }
+    }
+
+    /// Follows the code points that H.265 headers give.
+    fn coded(height: u32, transfer: Option<u32>, matrix: Option<u32>) -> Self {
+        let usual = Self::usual(height);
+        Self {
+            matrix: match matrix {
+                Some(1) => Matrix::Bt709,
+                Some(5 | 6) => Matrix::Bt601,
+                Some(9 | 10) => Matrix::Bt2020,
+                _ => usual.matrix,
+            },
+            curve: match transfer {
+                Some(16) => Curve::Pq,
+                Some(18) => Curve::Hlg,
+                _ => usual.curve,
+            },
+        }
+    }
+}
+
 /// Decodes one access unit at a time, returning frames in display order.
 pub trait VideoDecoder: Send {
     fn decode(&mut self, data: &[u8], pts: Option<i64>, out: &mut Vec<Frame>);
     fn flush(&mut self, out: &mut Vec<Frame>);
     /// Pieces of the stream that could not be decoded.
     fn errors(&self) -> u64;
+    /// Whether to leave out pictures that no other picture needs, because
+    /// decoding cannot keep up.
+    fn hurry(&mut self, _on: bool) {}
 }
 
 /// Returns `None` when there is no decoder for `codec` yet.
 pub fn decoder(codec: Codec) -> Option<Box<dyn VideoDecoder>> {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 6));
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = cores.clamp(2, 6);
     match codec {
         Codec::H264 => Some(Box::new(H264::new(threads))),
-        Codec::Hevc => Some(Box::new(Hevc::new(threads))),
+        Codec::Hevc => {
+            // 4K needs everything there is. Pictures often wait for each other,
+            // so a few more threads than cores keep the processor busy.
+            Some(Box::new(Hevc::new((cores + cores / 3).clamp(2, 16))))
+        }
         Codec::Mpeg2Video => Some(Box::new(Mpeg2::default())),
         _ => None,
     }
@@ -207,8 +291,9 @@ impl H264 {
                 out.push(Frame {
                     width: f.width,
                     height: f.height,
-                    planes: [f.y, f.u, f.v],
+                    planes: [f.y, f.u, f.v].map(Samples::Bytes),
                     bit_depth: f.bit_depth,
+                    colour: Colour::usual(f.height),
                     interlaced: self.interlaced,
                     lower_first: false,
                     aspect: self.aspect,
@@ -287,6 +372,13 @@ struct Hevc {
     decoder: rust_h265::Decoder,
     timestamps: Timestamps,
     start: Start,
+    sequence: Sequence,
+    /// The transfer curve preferred over the one in the sequence header.
+    transfer: Option<u32>,
+    pairs: Pairs,
+    hurry: bool,
+    /// The highest layer seen. Pictures there are not needed by other layers.
+    top_layer: u8,
     errors: u64,
 }
 
@@ -298,44 +390,154 @@ impl Hevc {
                 .with_threads(threads),
             timestamps: Timestamps::default(),
             start: Start::default(),
+            sequence: Sequence::default(),
+            transfer: None,
+            pairs: Pairs::default(),
+            hurry: false,
+            top_layer: 0,
             errors: 0,
         }
     }
 
     fn emit(&mut self, f: rust_h265::Frame, out: &mut Vec<Frame>) {
         let pts = self.timestamps.pop(f.pic_order_cnt);
-        if f.chroma_format_idc == 1 && self.start.shows(pts) {
-            out.push(Frame {
-                width: f.width,
-                height: f.height,
-                planes: [f.y, f.u, f.v].map(plane_bytes),
-                bit_depth: f.bit_depth,
-                interlaced: false,
-                lower_first: false,
-                aspect: None,
-                pts,
-            });
+        if f.chroma_format_idc != 1 || !self.start.shows(pts) {
+            return;
+        }
+        let fields = self.sequence.fields;
+        let height = if fields { f.height * 2 } else { f.height };
+        let transfer = self.transfer.or(self.sequence.colour.map(|c| c.0));
+        let frame = Frame {
+            width: f.width,
+            height,
+            planes: [f.y, f.u, f.v].map(|plane| match plane {
+                rust_h265::PixelData::U8(p) => Samples::Bytes(p),
+                rust_h265::PixelData::U16(p) => Samples::Words(p),
+            }),
+            bit_depth: f.bit_depth,
+            colour: Colour::coded(height, transfer, self.sequence.colour.map(|c| c.1)),
+            interlaced: fields,
+            lower_first: false,
+            aspect: self
+                .sequence
+                .sample
+                .and_then(|sample| shape::aspect((f.width, height), sample)),
+            pts,
+        };
+        if fields {
+            out.extend(self.pairs.join(frame));
+        } else {
+            out.push(frame);
         }
     }
 }
 
-fn plane_bytes(plane: rust_h265::PixelData) -> Vec<u8> {
-    match plane {
-        rust_h265::PixelData::U8(p) => p,
-        rust_h265::PixelData::U16(p) => p.iter().flat_map(|s| s.to_le_bytes()).collect(),
+/// Joins pictures that hold one field each into whole interlaced frames.
+#[derive(Default)]
+struct Pairs {
+    /// Whether the field with this timestamp is the lower one.
+    lower: BTreeMap<i64, bool>,
+    /// The first field of a frame, and whether it is the lower one.
+    first: Option<(Frame, bool)>,
+}
+
+impl Pairs {
+    fn note(&mut self, pts: i64, lower: bool) {
+        self.lower.insert(pts, lower);
+        while self.lower.len() > 64 {
+            self.lower.pop_first();
+        }
+    }
+
+    /// Takes the next field, whose height is already that of the frame. Returns
+    /// a frame once it is complete. A field without a partner is left out.
+    fn join(&mut self, field: Frame) -> Option<Frame> {
+        let noted = field.pts.and_then(|pts| self.lower.remove(&pts));
+        let Some((first, first_lower)) = self.first.take() else {
+            self.first = Some((field, noted.unwrap_or(false)));
+            return None;
+        };
+        let lower = noted.unwrap_or(!first_lower);
+        let near = match (first.pts, field.pts) {
+            (Some(a), Some(b)) => (1..=2000).contains(&(b - a)),
+            _ => true,
+        };
+        if lower == first_lower || !near || first.planes[0].len() != field.planes[0].len() {
+            self.first = Some((field, lower));
+            return None;
+        }
+        let (upper, under) = if first_lower {
+            (&field, &first)
+        } else {
+            (&first, &field)
+        };
+        let width = first.width as usize;
+        let plane = |n: usize, width| upper.planes[n].weave(&under.planes[n], width);
+        Some(Frame {
+            planes: [
+                plane(0, width),
+                plane(1, width.div_ceil(2)),
+                plane(2, width.div_ceil(2)),
+            ],
+            lower_first: first_lower,
+            ..first
+        })
     }
 }
 
-/// Whether an Annex B unit holds a picture of one of these types. Decoding can
-/// begin at 16 to 21, of which 16 to 20 restart the picture order count.
-fn hevc_has_picture(data: &[u8], types: std::ops::RangeInclusive<u8>) -> bool {
-    data.windows(4)
-        .any(|w| w[..3] == [0, 0, 1] && types.contains(&(w[3] >> 1 & 0x3f)))
+impl Samples {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(samples) => samples.len(),
+            Self::Words(samples) => samples.len(),
+        }
+    }
+
+    /// Alternates lines of `self` with lines of `under`.
+    fn weave(&self, under: &Self, width: usize) -> Self {
+        fn lines<T: Copy>(a: &[T], b: &[T], width: usize) -> Vec<T> {
+            let mut out = Vec::with_capacity(a.len() + b.len());
+            for (a, b) in a.chunks(width.max(1)).zip(b.chunks(width.max(1))) {
+                out.extend_from_slice(a);
+                out.extend_from_slice(b);
+            }
+            out
+        }
+        match (self, under) {
+            (Self::Bytes(a), Self::Bytes(b)) => Self::Bytes(lines(a, b, width)),
+            (Self::Words(a), Self::Words(b)) => Self::Words(lines(a, b, width)),
+            _ => self.clone(),
+        }
+    }
 }
 
 impl VideoDecoder for Hevc {
     fn decode(&mut self, data: &[u8], pts: Option<i64>, out: &mut Vec<Frame>) {
-        if !self.start.accept(hevc_has_picture(data, 16..=21), pts) {
+        let nals = rust_h265::parse_annex_b(data);
+        let mut messages = Messages::default();
+        let mut has_header = false;
+        for nal in &nals {
+            match nal.nal_unit_type {
+                rust_h265::NalUnitType::Sps => {
+                    has_header = true;
+                    if let Some(sequence) = hevc::sequence(&nal.rbsp) {
+                        self.sequence = sequence;
+                    }
+                }
+                rust_h265::NalUnitType::PrefixSei => messages.read(&nal.rbsp, &self.sequence),
+                _ => {}
+            }
+        }
+        if messages.transfer.is_some() {
+            self.transfer = messages.transfer;
+        }
+        let picture = nals.iter().find(|n| n.nal_unit_type.is_vcl());
+        let key = picture.is_some_and(|p| p.nal_unit_type.is_irap());
+        // Some channels never send a key picture, only marked starting points.
+        if !self
+            .start
+            .accept(key || (has_header && messages.recovery), pts)
+        {
             return;
         }
         if !self.start.shows(pts) {
@@ -343,11 +545,20 @@ impl VideoDecoder for Hevc {
             // which would leave their timestamps behind.
             return;
         }
+        if let Some(picture) = picture {
+            self.top_layer = self.top_layer.max(picture.temporal_id);
+            if self.hurry && picture.temporal_id == self.top_layer && is_unneeded(data) {
+                return;
+            }
+        }
         if let Some(pts) = pts {
             self.timestamps.push(pts, hevc_has_picture(data, 16..=20));
+            if let Some(lower) = messages.lower {
+                self.pairs.note(pts, lower);
+            }
         }
-        for nal in rust_h265::parse_annex_b(data) {
-            match self.decoder.decode_nal(&nal) {
+        for nal in &nals {
+            match self.decoder.decode_nal(nal) {
                 Ok(Some(frame)) => self.emit(frame, out),
                 Ok(None) => {}
                 Err(_) => self.errors += 1,
@@ -370,6 +581,27 @@ impl VideoDecoder for Hevc {
     fn errors(&self) -> u64 {
         self.errors
     }
+
+    fn hurry(&mut self, on: bool) {
+        self.hurry = on;
+    }
+}
+
+/// Whether an Annex B unit holds a picture of one of these types. Decoding can
+/// begin at 16 to 21, of which 16 to 20 restart the picture order count.
+fn hevc_has_picture(data: &[u8], types: std::ops::RangeInclusive<u8>) -> bool {
+    data.windows(4)
+        .any(|w| w[..3] == [0, 0, 1] && types.contains(&(w[3] >> 1 & 0x3f)))
+}
+
+/// Whether no picture of the same layer needs this H.265 picture: its type is
+/// even and below 16.
+fn is_unneeded(data: &[u8]) -> bool {
+    data.windows(4)
+        .filter(|w| w[..3] == [0, 0, 1])
+        .map(|w| w[3] >> 1 & 0x3f)
+        .find(|kind| *kind < 32)
+        .is_some_and(|kind| kind < 16 && kind % 2 == 0)
 }
 
 #[derive(Default)]
@@ -420,7 +652,8 @@ impl Mpeg2 {
                 lower_first: !p.progressive_frame && !p.top_field_first,
                 aspect: (aspect.0 > 0 && aspect.1 > 0).then_some(aspect.0 as f32 / aspect.1 as f32),
                 pts,
-                planes: [p.y, p.cb, p.cr],
+                planes: [p.y, p.cb, p.cr].map(Samples::Bytes),
+                colour: Colour::usual(p.height),
             });
         }
     }
@@ -580,6 +813,63 @@ mod tests {
         assert_eq!(d.time(11_799, rate, true), Some(11_799));
         assert_eq!(d.time(Mpeg2::NONE, rate, false), Some(17_199));
         assert_eq!(d.time(90_000, rate, false), Some(90_000));
+    }
+
+    /// A field two samples wide and two lines high, in a frame of four lines.
+    fn field(pts: i64, value: u8) -> Frame {
+        Frame {
+            width: 2,
+            height: 4,
+            planes: [vec![value; 4], vec![value; 1], vec![value; 1]].map(Samples::Bytes),
+            bit_depth: 8,
+            colour: Colour::usual(4),
+            interlaced: true,
+            lower_first: false,
+            aspect: None,
+            pts: Some(pts),
+        }
+    }
+
+    #[test]
+    fn joins_fields_into_frames() {
+        let mut pairs = Pairs::default();
+        for (pts, lower) in [(0, true), (1800, false), (5400, true), (9000, false)] {
+            pairs.note(pts, lower);
+        }
+        // The lower field comes first here, but its lines still go below.
+        assert!(pairs.join(field(0, 1)).is_none());
+        let frame = pairs.join(field(1800, 2)).unwrap();
+        assert_eq!(frame.planes[0].as_bytes(), [2, 2, 1, 1, 2, 2, 1, 1]);
+        assert_eq!(frame.planes[1].as_bytes(), [2, 1]);
+        assert_eq!((frame.pts, frame.lower_first), (Some(0), true));
+        // A field whose partner was lost must not pair with the next frame.
+        assert!(pairs.join(field(5400, 3)).is_none());
+        assert!(pairs.join(field(9000, 4)).is_none());
+        let frame = pairs.join(field(10_800, 5)).unwrap();
+        assert_eq!((frame.pts, frame.lower_first), (Some(9000), false));
+    }
+
+    #[test]
+    fn follows_the_colours_in_the_header() {
+        let colour = |height, codes: Option<(u32, u32)>| {
+            let c = Colour::coded(height, codes.map(|c| c.0), codes.map(|c| c.1));
+            (c.matrix, c.curve)
+        };
+        assert_eq!(colour(2160, Some((16, 9))), (Matrix::Bt2020, Curve::Pq));
+        assert_eq!(colour(2160, Some((18, 9))), (Matrix::Bt2020, Curve::Hlg));
+        assert_eq!(colour(576, Some((1, 1))), (Matrix::Bt709, Curve::Standard));
+        assert_eq!(colour(576, None), (Matrix::Bt601, Curve::Standard));
+        // 2 means unspecified.
+        assert_eq!(colour(1080, Some((2, 2))), (Matrix::Bt709, Curve::Standard));
+    }
+
+    #[test]
+    fn finds_pictures_that_can_be_left_out() {
+        let unit = |kind: u8| [0, 0, 1, 35 << 1, 1, 0, 0, 1, kind << 1, 1];
+        assert!(is_unneeded(&unit(0)));
+        assert!(is_unneeded(&unit(8)));
+        assert!(!is_unneeded(&unit(1)));
+        assert!(!is_unneeded(&unit(20)));
     }
 
     #[test]

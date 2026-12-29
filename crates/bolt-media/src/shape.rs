@@ -74,37 +74,16 @@ pub fn h264_sample(sps: &[u8]) -> Option<(u32, u32)> {
     if !r.flag()? || !r.flag()? {
         return None;
     }
-    const COMMON: [(u32, u32); 16] = [
-        (1, 1),
-        (12, 11),
-        (10, 11),
-        (16, 11),
-        (40, 33),
-        (24, 11),
-        (20, 11),
-        (32, 11),
-        (80, 33),
-        (18, 11),
-        (15, 11),
-        (64, 33),
-        (160, 99),
-        (4, 3),
-        (3, 2),
-        (2, 1),
-    ];
-    match r.bits(8)? {
-        255 => Some((r.bits(16)?, r.bits(16)?)),
-        index => COMMON.get((index as usize).checked_sub(1)?).copied(),
-    }
+    r.sample_shape()?
 }
 
-struct Bits<'a> {
-    data: &'a [u8],
-    at: usize,
+pub(crate) struct Bits<'a> {
+    pub data: &'a [u8],
+    pub at: usize,
 }
 
 impl Bits<'_> {
-    fn bits(&mut self, count: usize) -> Option<u32> {
+    pub fn bits(&mut self, count: usize) -> Option<u32> {
         let mut value = 0;
         for _ in 0..count {
             let byte = self.data.get(self.at / 8)?;
@@ -114,12 +93,46 @@ impl Bits<'_> {
         Some(value)
     }
 
-    fn flag(&mut self) -> Option<bool> {
+    pub fn flag(&mut self) -> Option<bool> {
         Some(self.bits(1)? != 0)
     }
 
+    /// The shape of one sample, as H.264 and H.265 both write it. The inner value
+    /// is `None` if unspecified.
+    pub fn sample_shape(&mut self) -> Option<Option<(u32, u32)>> {
+        const COMMON: [(u32, u32); 16] = [
+            (1, 1),
+            (12, 11),
+            (10, 11),
+            (16, 11),
+            (40, 33),
+            (24, 11),
+            (20, 11),
+            (32, 11),
+            (80, 33),
+            (18, 11),
+            (15, 11),
+            (64, 33),
+            (160, 99),
+            (4, 3),
+            (3, 2),
+            (2, 1),
+        ];
+        Some(match self.bits(8)? {
+            255 => Some((self.bits(16)?, self.bits(16)?)),
+            index => (index as usize)
+                .checked_sub(1)
+                .and_then(|i| COMMON.get(i).copied()),
+        })
+    }
+
+    pub fn skip(&mut self, count: usize) -> Option<()> {
+        self.at += count;
+        (self.at <= self.data.len() * 8).then_some(())
+    }
+
     /// An unsigned Exp-Golomb number.
-    fn ue(&mut self) -> Option<u32> {
+    pub fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0;
         while !self.flag()? {
             zeros += 1;

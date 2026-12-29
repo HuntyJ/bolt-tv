@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytemuck = "1.25.2"
 cpal = "0.18.2"
-filmcraft-ac3 = "0.9.0"
 filmcraft-mpeg2v = { version = "0.9.0", default-features = false }
+oxideav-ac3 = "0.0.15"
+oxideav-core = "0.3.0"
 rust_h264 = "0.6.1"
 rust_h265 = "0.5.0"
 rusty_aac = "2.3.1"

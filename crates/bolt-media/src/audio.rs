@@ -1,5 +1,6 @@
 //! Audio decoding for broadcast codecs. Output is always stereo.
 
+use oxideav_core::{CodecId, CodecParameters, Decoder, Error, Packet, SampleFormat, TimeBase};
 use rusty_aac::{AacDecoder, latm::LatmDecoder};
 use symphonia::core::codecs::audio::{
     AudioCodecParameters, AudioDecoder as _, AudioDecoderOptions, well_known::CODEC_ID_MP2,
@@ -33,7 +34,7 @@ enum Backend {
     Mp2(Box<MpaDecoder>),
     Adts(Box<AacDecoder>),
     Latm(Box<LatmDecoder>),
-    Ac3(Box<filmcraft_ac3::Decoder>),
+    Ac3(Box<dyn Decoder>),
 }
 
 pub struct AudioDecoder {
@@ -58,7 +59,13 @@ impl AudioDecoder {
             }
             Codec::AacAdts => Backend::Adts(Box::default()),
             Codec::AacLatm => Backend::Latm(Box::default()),
-            Codec::Ac3 | Codec::Eac3 => Backend::Ac3(Box::default()),
+            Codec::Ac3 | Codec::Eac3 => {
+                // This decoder takes both kinds.
+                let id = CodecId::new(oxideav_ac3::CODEC_ID_STR_EAC3);
+                let mut params = CodecParameters::audio(id);
+                params.sample_format = Some(SampleFormat::F32);
+                Backend::Ac3(oxideav_ac3::decoder::make_eac3_decoder(&params).ok()?)
+            }
             _ => return None,
         };
         Some(Self {
@@ -154,7 +161,7 @@ impl Backend {
             Self::Adts(_) => rusty_aac::parse_adts(d).ok().map(|h| h.frame_length),
             Self::Latm(_) => rusty_aac::latm::is_loas(d)
                 .then(|| 3 + (usize::from(d[1] & 0x1f) << 8 | usize::from(d[2]))),
-            Self::Ac3(_) => filmcraft_ac3::parse_header(d).ok().map(|h| h.frame_bytes),
+            Self::Ac3(_) => ac3_header(d).map(|h| h.bytes),
         };
         match len {
             Some(len) if len > 0 => Framing::Length(len),
@@ -182,15 +189,74 @@ impl Backend {
                 Some((audio.sample_rate, audio.channels.into(), audio.samples))
             }
             Self::Ac3(decoder) => {
-                let audio = decoder.decode(frame).ok()?;
-                let channels = audio.channels.len();
-                let count = audio.channels.first().map_or(0, Vec::len);
-                let samples = (0..count)
-                    .flat_map(|i| audio.channels.iter().map(move |c| c[i]))
-                    .collect();
-                Some((audio.header.sample_rate, channels, samples))
+                let header = ac3_header(frame)?;
+                if header.extra {
+                    return Some((header.rate, 2, Vec::new()));
+                }
+                let packet = Packet::new(0, TimeBase::new(1, 90_000), frame.to_vec());
+                decoder.send_packet(&packet).ok()?;
+                let (mut channels, mut samples) = (2, Vec::new());
+                loop {
+                    match decoder.receive_frame() {
+                        Ok(oxideav_core::Frame::Audio(audio)) => {
+                            let data = audio.data.first()?;
+                            channels = data.len() / 4 / audio.samples.max(1) as usize;
+                            let (values, _) = data.as_chunks::<4>();
+                            samples.extend(values.iter().map(|v| f32::from_le_bytes(*v)));
+                        }
+                        Ok(_) | Err(Error::NeedMore) => break,
+                        Err(_) => return None,
+                    }
+                }
+                Some((header.rate, channels, samples))
             }
         }
+    }
+}
+
+struct Ac3Header {
+    bytes: usize,
+    rate: u32,
+    /// Adds channels to another frame, or belongs to another programme.
+    extra: bool,
+}
+
+/// Reads the start of an AC-3 or E-AC-3 frame.
+fn ac3_header(d: &[u8]) -> Option<Ac3Header> {
+    const RATES: [u32; 3] = [48_000, 44_100, 32_000];
+    const KBPS: [usize; 19] = [
+        32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+    ];
+    if d.len() < 6 || d[..2] != [0x0b, 0x77] {
+        return None;
+    }
+    let rate = RATES.get(usize::from(d[4] >> 6)).copied();
+    match d[5] >> 3 {
+        version @ 0..=10 => {
+            let rate = rate?;
+            let size = usize::from(d[4] & 0x3f);
+            let kbps = KBPS.get(size / 2)?;
+            // A frame holds 1536 samples, and its size is in 16-bit words.
+            let mut words = kbps * 96_000 / rate as usize;
+            if rate == 44_100 {
+                words += size % 2;
+            }
+            Some(Ac3Header {
+                bytes: words * 2,
+                rate: rate >> version.saturating_sub(8),
+                extra: false,
+            })
+        }
+        11..=16 => Some(Ac3Header {
+            bytes: ((usize::from(d[2] & 7) << 8 | usize::from(d[3])) + 1) * 2,
+            // Low rates are half of the usual ones.
+            rate: match rate {
+                Some(rate) => rate,
+                None => RATES.get(usize::from(d[4] >> 4 & 3))? / 2,
+            },
+            extra: d[2] >> 6 == 1 || d[2] >> 3 & 7 != 0,
+        }),
+        _ => None,
     }
 }
 
@@ -280,6 +346,36 @@ mod tests {
         let input = [vec![0xff, 1, 2, 0xff, 0xff], silence()].concat();
         decoder.decode(&input, Some(5), &mut out);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn reads_ac3_headers() {
+        let read = |d: [u8; 6]| ac3_header(&d).map(|h| (h.bytes, h.rate, h.extra));
+        // As sent by Sky (AC-3) and Canal+ (E-AC-3).
+        assert_eq!(
+            read([0x0b, 0x77, 0, 0, 0x1c, 0x30]),
+            Some((1536, 48_000, false))
+        );
+        assert_eq!(
+            read([0x0b, 0x77, 0, 0xff, 0x30, 0x80]),
+            Some((512, 48_000, false))
+        );
+        // 44.1 kHz frames alternate between two sizes.
+        assert_eq!(
+            read([0x0b, 0x77, 0, 0, 0x54, 0x40]),
+            Some((834, 44_100, false))
+        );
+        assert_eq!(
+            read([0x0b, 0x77, 0, 0, 0x55, 0x40]),
+            Some((836, 44_100, false))
+        );
+        // Extra channels.
+        assert_eq!(
+            read([0x0b, 0x77, 0x40, 0xff, 0x30, 0x80]),
+            Some((512, 48_000, true))
+        );
+        assert_eq!(read([0x0b, 0x77, 0, 0, 0xc0, 0x30]), None);
+        assert_eq!(read([0x0b, 0x77, 0, 0, 0x3f, 0x30]), None);
     }
 
     #[test]

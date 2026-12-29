@@ -81,6 +81,8 @@ struct Shared {
     frames: Mutex<Frames>,
     room: Condvar,
     errors: AtomicU64,
+    /// Pictures received but not yet decoded.
+    waiting: AtomicU32,
     /// No sound will come, so the picture has to keep its own time.
     silent: AtomicBool,
 }
@@ -127,6 +129,7 @@ impl Player {
             frames: Mutex::default(),
             room: Condvar::new(),
             errors: AtomicU64::new(0),
+            waiting: AtomicU32::new(0),
             silent: AtomicBool::new(audio.is_none()),
         });
         if let Some(audio) = &audio {
@@ -459,6 +462,7 @@ fn play_stream(
         let mut frames = lock(&shared.frames);
         frames.ready.clear();
         frames.epoch = None;
+        shared.waiting.store(0, Ordering::SeqCst);
     }
     std::thread::scope(|scope| {
         scope.spawn(|| video_loop(receive, shared, audio));
@@ -546,11 +550,16 @@ impl<'a> Session<'a> {
             let pts = pes.pts.map(|pts| self.timeline.place(pes.pid, pts));
             // When the decoder is ten seconds behind, losing pictures is the
             // only way to catch up. Blocking would stop the sound as well.
-            let _ = self.video.try_send(Unit {
+            let unit = Unit {
                 codec: track.codec,
                 data: pes.data,
                 pts,
-            });
+            };
+            // Counted first, so that the decoder cannot take it off too early.
+            self.shared.waiting.fetch_add(1, Ordering::SeqCst);
+            if self.video.try_send(unit).is_err() {
+                self.shared.waiting.fetch_sub(1, Ordering::SeqCst);
+            }
             self.soundless = self.soundless.saturating_add(1);
             if self.soundless == SOUNDLESS_UNITS {
                 self.shared.silent.store(true, Ordering::SeqCst);
@@ -596,11 +605,23 @@ impl<'a> Session<'a> {
     }
 }
 
+/// Whether decoding is falling behind: pictures wait to be decoded while hardly
+/// any are ready. Few ready pictures alone may only mean a slow delivery.
+fn must_hurry(hurrying: bool, waiting: u32, ready: usize) -> bool {
+    if hurrying {
+        ready < READY_FRAMES - 1
+    } else {
+        waiting >= 10 && ready <= 1
+    }
+}
+
 fn video_loop(units: Receiver<Unit>, shared: &Shared, audio: Option<&AudioQueue>) {
     let mut decoder: Option<(Codec, Box<dyn video::VideoDecoder>)> = None;
     let mut out = Vec::new();
     let mut counted = 0;
+    let mut hurry = false;
     for unit in units {
+        let waiting = shared.waiting.fetch_sub(1, Ordering::SeqCst) - 1;
         if decoder
             .as_ref()
             .is_none_or(|(codec, _)| *codec != unit.codec)
@@ -611,6 +632,8 @@ fn video_loop(units: Receiver<Unit>, shared: &Shared, audio: Option<&AudioQueue>
         let Some((_, decoder)) = &mut decoder else {
             continue;
         };
+        hurry = must_hurry(hurry, waiting, lock(&shared.frames).ready.len());
+        decoder.hurry(hurry);
         decoder.decode(&unit.data, unit.pts, &mut out);
         let errors = decoder.errors();
         shared.errors.fetch_add(errors - counted, Ordering::Relaxed);
@@ -653,8 +676,9 @@ mod tests {
         Arc::new(Frame {
             width: 2,
             height: 2,
-            planes: [vec![0; 4], vec![0], vec![0]],
+            planes: [vec![0; 4], vec![0], vec![0]].map(video::Samples::Bytes),
             bit_depth: 8,
+            colour: video::Colour::usual(2),
             interlaced,
             lower_first: false,
             aspect: None,
@@ -677,6 +701,7 @@ mod tests {
                 }),
                 room: Condvar::new(),
                 errors: AtomicU64::new(0),
+                waiting: AtomicU32::new(0),
                 silent: AtomicBool::new(audio.is_none()),
             }),
             audio,
@@ -763,6 +788,16 @@ mod tests {
             });
         }
         assert!(v.shared.silent.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn hurries_only_while_decoding_falls_behind() {
+        assert!(!must_hurry(false, 0, 0));
+        assert!(!must_hurry(false, 50, 6));
+        assert!(must_hurry(false, 10, 1));
+        // Keeps going until there is some reserve again.
+        assert!(must_hurry(true, 0, 3));
+        assert!(!must_hurry(true, 40, READY_FRAMES));
     }
 
     #[test]

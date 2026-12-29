@@ -3,8 +3,11 @@
 use std::sync::Arc;
 
 use bolt_media::player::Picture;
-use bolt_media::video::Frame;
+use bolt_media::video::{Curve, Frame, Matrix, Samples};
 use slint::wgpu_30::wgpu;
+
+/// Values in the shader's `Params`.
+const PARAMS: usize = 8;
 
 pub struct VideoSurface {
     device: wgpu::Device,
@@ -90,7 +93,7 @@ impl VideoSurface {
             for (texture, plane) in target.planes.iter().zip(&frame.planes) {
                 self.queue.write_texture(
                     texture.as_image_copy(),
-                    plane,
+                    plane.as_bytes(),
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(texture.width() * (1 + u32::from(wide))),
@@ -105,10 +108,29 @@ impl VideoSurface {
             (false, _) => -1,
             (true, second) => (second != frame.lower_first).into(),
         };
-        let params = [
+        let scale = if wide {
+            (255 << (frame.bit_depth - 8)) as f32
+        } else {
+            0.0
+        };
+        let matrix = match frame.colour.matrix {
+            Matrix::Bt601 => 0u32,
+            Matrix::Bt709 => 1,
+            Matrix::Bt2020 => 2,
+        };
+        let curve = match frame.colour.curve {
+            Curve::Standard => 0u32,
+            Curve::Pq => 1,
+            Curve::Hlg => 2,
+        };
+        let params: [[u8; 4]; PARAMS] = [
             field.to_ne_bytes(),
-            u32::from(wide).to_ne_bytes(),
-            u32::from(frame.height >= 720).to_ne_bytes(),
+            scale.to_ne_bytes(),
+            u32::from(frame.height < 720).to_ne_bytes(),
+            matrix.to_ne_bytes(),
+            curve.to_ne_bytes(),
+            [0; 4],
+            [0; 4],
             [0; 4],
         ];
         self.queue
@@ -167,7 +189,7 @@ impl VideoSurface {
         );
         let params = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("video"),
-            size: 16,
+            size: PARAMS as u64 * 4,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -222,20 +244,23 @@ fn is_drawable(frame: &Frame, limit: u32) -> bool {
     let bytes = if frame.bit_depth > 8 { 2 } else { 1 };
     let chroma = w.div_ceil(2) as usize * h.div_ceil(2) as usize * bytes;
     let luma = w as usize * h as usize * bytes;
-    frame.planes[0].len() == luma && frame.planes[1..].iter().all(|p| p.len() == chroma)
+    let holds = |plane: &Samples, size| plane.as_bytes().len() == size;
+    holds(&frame.planes[0], luma) && frame.planes[1..].iter().all(|p| holds(p, chroma))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bolt_media::video::Colour;
 
     #[test]
     fn refuses_frames_whose_planes_do_not_match() {
         let mut frame = Frame {
             width: 4,
             height: 4,
-            planes: [vec![0; 16], vec![0; 4], vec![0; 4]],
+            planes: [vec![0; 16], vec![0; 4], vec![0; 4]].map(Samples::Bytes),
             bit_depth: 8,
+            colour: Colour::usual(4),
             interlaced: false,
             lower_first: false,
             aspect: None,

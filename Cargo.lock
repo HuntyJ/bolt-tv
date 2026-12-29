@@ -443,9 +443,11 @@ dependencies = [
 name = "bolt-media"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "cpal",
- "filmcraft-ac3",
  "filmcraft-mpeg2v",
+ "oxideav-ac3",
+ "oxideav-core",
  "rust_h264",
  "rust_h265",
  "rusty_aac",
@@ -1204,15 +1206,6 @@ checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
 dependencies = [
  "cfg-if",
  "libc",
-]
-
-[[package]]
-name = "filmcraft-ac3"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d17e68e57e0039be2264551c24f22b622079e43c4ec6d736626348220e98b79"
-dependencies = [
- "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -3271,6 +3264,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "oxideav-ac3"
+version = "0.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "895a234778fe51f3cfc88ffb5587bafe2db6782502ceaec26cc7c1b674c0f2bf"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
+name = "oxideav-core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "955674e1e16afb39cbc6332076392acbcad6769b9662340bb084d06cb3a4c3ab"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
